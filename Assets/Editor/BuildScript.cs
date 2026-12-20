@@ -22,7 +22,7 @@ public static class BuildScript
         EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(ScenePath, true) };
         PlayerSettings.companyName = "Kaktys";
         PlayerSettings.productName = "VoxelHuman";
-        PlayerSettings.bundleVersion = "0.4";
+        PlayerSettings.bundleVersion = "0.5";
         PlayerSettings.SetApplicationIdentifier(
             UnityEditor.Build.NamedBuildTarget.Android, "com.kaktys.voxelhuman");
         AssetDatabase.SaveAssets();
