@@ -5,8 +5,9 @@ using UnityEngine;
 
 // VoxelHuman — прототип в стиле Teardown: воксельные люди разрушаются на кубики.
 // Вся сцена строится кодом, сцена-пустышка достаточна.
-// v0.3: воксели 0,05 м, FPS-камера с захватом курсора, молоток в руке,
-// удар отламывает понемногу воксели в точке попадания.
+// v0.4: воксели вплотную без щелей и без случайных оттенков (цельная
+// поверхность как в Teardown), удар молотком надёжно отламывает каждый раз:
+// цель ищется по самим вокселям вдоль луча прицела, а не по невидимому хитбоксу.
 public class VoxelHumanGame : MonoBehaviour
 {
     static readonly Dictionary<Color, Material> Mats = new Dictionary<Color, Material>();
@@ -15,7 +16,7 @@ public class VoxelHumanGame : MonoBehaviour
     const float Vox = 0.05f;          // размер вокселя, м (как в Teardown — мелко)
     const float EyeHeight = 1.7f;
     const float HammerReach = 3.6f;
-    const float ChipRadius = 0.14f;   // молоток отламывает понемногу
+    const float ChipRadius = 0.15f;   // молоток отламывает понемногу
 
     readonly List<GameObject> _humans = new List<GameObject>();
     readonly List<Transform> _voxels = new List<Transform>(); // все разрушаемые воксели
@@ -75,15 +76,15 @@ public class VoxelHumanGame : MonoBehaviour
     // снимаем момент с молотком в кадре и отлетающими вокселями.
     IEnumerator Shot(float delay, string path)
     {
-        _playerPos = new Vector3(0.7f, 0f, 3.7f);
-        _yaw = 180f + 13f;
-        _pitch = -11f;
+        _playerPos = new Vector3(0.55f, 0f, 2.7f);
+        _yaw = 180f + 12f;
+        _pitch = 5f; // положительный pitch = взгляд вниз
         ApplyCamera(0f);
         yield return new WaitForSeconds(0.6f);
         _swingT = 0f;
         _swingHitDone = false;
         yield return new WaitForSeconds(0.14f); // молоток в ударе
-        Chip(new Vector3(0f, 1.22f, 0.14f), ChipRadius + 0.03f);
+        Chip(new Vector3(0f, 1.25f, 0.1f), ChipRadius);
         yield return new WaitForSeconds(Mathf.Max(0.05f, delay));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
         ScreenCapture.CaptureScreenshot(path);
@@ -98,7 +99,8 @@ public class VoxelHumanGame : MonoBehaviour
             var baseMat = Resources.Load<Material>("VoxelMat");
             m = baseMat != null ? new Material(baseMat) : new Material(Shader.Find("Standard"));
             m.color = c;
-            m.SetFloat("_Glossiness", 0.08f);
+            m.SetFloat("_Glossiness", 0f);
+            m.SetFloat("_Metallic", 0f);
             m.enableInstancing = true;
             Mats[c] = m;
         }
@@ -133,20 +135,35 @@ public class VoxelHumanGame : MonoBehaviour
 
     void BuildWorld()
     {
-        RenderSettings.ambientLight = new Color(0.34f, 0.36f, 0.40f);
+        // Свет как в Teardown: тёплое солнце, мягкие тени, небо даёт заполнение,
+        // плоские цвета без бликов — поверхность читается цельной.
+        RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
+        RenderSettings.ambientSkyColor = new Color(0.42f, 0.48f, 0.58f);
+        RenderSettings.ambientEquatorColor = new Color(0.33f, 0.33f, 0.31f);
+        RenderSettings.ambientGroundColor = new Color(0.30f, 0.28f, 0.24f);
+        RenderSettings.fog = true;
+        RenderSettings.fogMode = FogMode.Linear;
+        RenderSettings.fogColor = new Color(0.72f, 0.80f, 0.90f);
+        RenderSettings.fogStartDistance = 25f;
+        RenderSettings.fogEndDistance = 70f;
+        QualitySettings.shadowResolution = ShadowResolution.VeryHigh;
+        QualitySettings.shadowDistance = 45f;
+        QualitySettings.shadowCascades = 4;
         if (GameObject.Find("Sun") == null)
         {
             var sun = new GameObject("Sun").AddComponent<Light>();
             sun.type = LightType.Directional;
-            sun.intensity = 1.0f;
+            sun.intensity = 1.12f;
+            sun.color = new Color(1f, 0.96f, 0.88f);
             sun.shadows = LightShadows.Soft;
+            sun.shadowStrength = 0.9f;
             sun.transform.rotation = Quaternion.Euler(52f, -35f, 0f);
         }
 
         _cam = Camera.main;
         if (_cam == null) _cam = new GameObject("Camera").AddComponent<Camera>();
         _cam.tag = "MainCamera";
-        _cam.backgroundColor = new Color(0.62f, 0.76f, 0.92f);
+        _cam.backgroundColor = new Color(0.72f, 0.80f, 0.90f);
         _cam.clearFlags = CameraClearFlags.SolidColor;
         _cam.nearClipPlane = 0.04f;
         ApplyCamera(0f);
@@ -158,7 +175,7 @@ public class VoxelHumanGame : MonoBehaviour
         for (int x = -10; x < 10; x++)
         for (int z = -10; z < 10; z++)
         {
-            var c = ((x + z) & 1) == 0 ? new Color(0.30f, 0.36f, 0.28f) : new Color(0.26f, 0.32f, 0.24f);
+            var c = ((x + z) & 1) == 0 ? new Color(0.30f, 0.32f, 0.28f) : new Color(0.29f, 0.31f, 0.27f);
             Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world)
                 .AddComponent<BoxCollider>();
         }
@@ -173,9 +190,9 @@ public class VoxelHumanGame : MonoBehaviour
         for (int x = 0; x < 32; x++)
         for (int y = 0; y < 20; y++)
         {
-            float shade = Random.Range(0, 4) * 0.02f;
+            // Размер ровно равен шагу сетки: никаких щелей между вокселями.
             VoxelBlock(world, new Vector3(3.6f + x * 0.1f, 0.05f + y * 0.1f, -2.4f),
-                0.096f, Color.Lerp(brick, Color.black, shade));
+                0.1f, (y & 1) == 0 ? brick : Color.Lerp(brick, Color.black, 0.06f));
         }
         AddHitBox(world, new Vector3(-4.2f, 0.9f, -1.5f), new Vector3(2.2f, 1.9f, 0.8f));
         AddHitBox(world, new Vector3(5.15f, 1.0f, -2.4f), new Vector3(3.3f, 2.1f, 0.3f));
@@ -193,10 +210,9 @@ public class VoxelHumanGame : MonoBehaviour
             if (!shell) continue;
             bool edge = (x == 0 || x == n - 1 ? 1 : 0) + (y == 0 || y == n - 1 ? 1 : 0)
                       + (z == 0 || z == n - 1 ? 1 : 0) >= 2;
-            float shade = Random.Range(0, 4) * 0.02f;
             VoxelBlock(parent, center + new Vector3(
                     (x - (n - 1) / 2f) * s, (y - (n - 1) / 2f) * s, (z - (n - 1) / 2f) * s),
-                s * 0.96f, Color.Lerp(edge ? frame : wood, Color.black, shade));
+                s, edge ? frame : wood);
         }
     }
 
@@ -254,18 +270,16 @@ public class VoxelHumanGame : MonoBehaviour
         var skinDark = new Color(0.88f, 0.66f, 0.50f);
         const float v = Vox;
 
+        // Клетки в словаре: деталь поверх тела ПЕРЕЗАПИСЫВАЕТ цвет клетки,
+        // а не кладёт второй воксель в то же место. Раньше дубли оставались
+        // после удара («не всегда ломается») и мерцали друг сквозь друга.
+        var cells = new Dictionary<Vector3Int, Color>();
         void Box(int x0, int x1, int y0, int y1, int z0, int z1, Color c)
         {
             for (int x = x0; x <= x1; x++)
             for (int y = y0; y <= y1; y++)
             for (int z = z0; z <= z1; z++)
-            {
-                bool shell = x == x0 || x == x1 || y == y0 || y == y1 || z == z0 || z == z1;
-                if (!shell) continue; // внутренние воксели не видны
-                float shade = Random.Range(0, 4) * 0.02f; // квантование — общие материалы
-                VoxelBlock(root.transform, new Vector3(x * v, y * v + v / 2f, z * v),
-                    v * 0.96f, Color.Lerp(c, Color.black, shade));
-            }
+                cells[new Vector3Int(x, y, z)] = c;
         }
         void Put(int x, int y, int z, Color c) => Box(x, x, y, y, z, z, c);
 
@@ -306,6 +320,23 @@ public class VoxelHumanGame : MonoBehaviour
         Box(-1, 1, 30, 30, 3, 3, new Color(0.55f, 0.25f, 0.22f)); // рот
         Put(-3, 31, 3, new Color(0.95f, 0.62f, 0.55f)); // румянец
         Put(3, 31, 3, new Color(0.95f, 0.62f, 0.55f));
+
+        // Спавним только поверхностные клетки, размер ровно равен шагу сетки:
+        // воксели стоят вплотную, поверхность цельная, без щелей и оттенков-шахмат.
+        var dirs = new[]
+        {
+            Vector3Int.right, Vector3Int.left, Vector3Int.up,
+            Vector3Int.down, new Vector3Int(0, 0, 1), new Vector3Int(0, 0, -1),
+        };
+        foreach (var kv in cells)
+        {
+            bool surface = false;
+            foreach (var d in dirs)
+                if (!cells.ContainsKey(kv.Key + d)) { surface = true; break; }
+            if (!surface) continue;
+            VoxelBlock(root.transform,
+                new Vector3(kv.Key.x * v, kv.Key.y * v + v / 2f, kv.Key.z * v), v, kv.Value);
+        }
 
         AddHitBox(root.transform, new Vector3(0f, 0.9f, 0f), new Vector3(0.9f, 1.85f, 0.45f));
         return root;
@@ -351,9 +382,7 @@ public class VoxelHumanGame : MonoBehaviour
         if (!_swingHitDone && _swingT >= 0.45f)
         {
             _swingHitDone = true;
-            if (!_shotMode && Physics.Raycast(_cam.transform.position, _cam.transform.forward,
-                    out var hit, HammerReach))
-                Chip(hit.point, ChipRadius);
+            if (!_shotMode) HammerHit();
         }
         float t = _swingT;
         // Замах назад-вверх, затем резкий удар вперёд-вниз и возврат
@@ -365,10 +394,67 @@ public class VoxelHumanGame : MonoBehaviour
         _hammer.localRotation = Quaternion.Euler(6f + swing * 62f, -10f - swing * 8f, swing * 10f);
     }
 
+    // Удар молотком. Цель ищем по самим вокселям вдоль луча прицела, а не по
+    // невидимому хитбоксу: хитбокс шире тела, и точка на нём оказывалась
+    // дальше радиуса отлома от настоящих вокселей (ноги, бока, стена, ящики
+    // не ломались вовсе). Теперь отламывается воксель, в который целишься.
+    void HammerHit()
+    {
+        Vector3 origin = _cam.transform.position;
+        Vector3 dir = _cam.transform.forward;
+        Transform best = null;
+        float bestT = float.MaxValue;
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            Vector3 to = tr.position - origin;
+            float t = Vector3.Dot(to, dir);
+            if (t < 0.15f || t > HammerReach || t >= bestT) continue;
+            float perp = (to - dir * t).magnitude;
+            float tol = Mathf.Max(0.065f, tr.localScale.x * 0.8f);
+            if (perp > tol) continue;
+            best = tr;
+            bestT = t;
+        }
+        if (best != null)
+        {
+            // Земля перед целью блокирует удар.
+            if (Physics.Raycast(origin, dir, out var block, bestT - 0.12f)
+                && block.collider.gameObject.name != "hitbox")
+                return;
+            Chip(best.position, ChipRadius);
+            return;
+        }
+        // Прицел между вокселями, но хитбокс задет: ломаем ближайший воксель.
+        if (Physics.Raycast(origin, dir, out var hit, HammerReach)
+            && hit.collider.gameObject.name == "hitbox")
+        {
+            Transform nearest = null;
+            float nd = 0.5f;
+            foreach (var tr in _voxels)
+            {
+                if (tr == null) continue;
+                float d = Vector3.Distance(tr.position, hit.point);
+                if (d < nd) { nd = d; nearest = tr; }
+            }
+            if (nearest != null) Chip(nearest.position, ChipRadius);
+        }
+    }
+
     // Отломить воксели в небольшом радиусе: они получают физику и падают.
+    // Если в радиусе пусто — гарантированно отламываем ближайший воксель.
     public void Chip(Vector3 point, float radius)
     {
-        Detach(point, radius, 0.7f);
+        if (Detach(point, radius, 0.7f) > 0) return;
+        Transform nearest = null;
+        float nd = radius + 0.35f;
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            float d = Vector3.Distance(tr.position, point);
+            if (d < nd) { nd = d; nearest = tr; }
+        }
+        if (nearest != null) Detach(nearest.position, 0.01f, 0.7f);
     }
 
     public void Explode(Vector3 center, float radius, float force)
@@ -376,8 +462,9 @@ public class VoxelHumanGame : MonoBehaviour
         Detach(center, radius, force);
     }
 
-    void Detach(Vector3 center, float radius, float force)
+    int Detach(Vector3 center, float radius, float force)
     {
+        int count = 0;
         float r2 = radius * radius;
         for (int i = _voxels.Count - 1; i >= 0; i--)
         {
@@ -387,6 +474,7 @@ public class VoxelHumanGame : MonoBehaviour
             Vector3 dir = p - center;
             if (dir.sqrMagnitude > r2) continue;
             _voxels.RemoveAt(i);
+            count++;
             var go = tr.gameObject;
             go.transform.SetParent(null, true);
             go.AddComponent<BoxCollider>();
@@ -398,6 +486,7 @@ public class VoxelHumanGame : MonoBehaviour
             rb.AddTorque(Random.insideUnitSphere * 5f, ForceMode.Impulse);
             Destroy(go, Random.Range(7f, 11f));
         }
+        return count;
     }
 
     void ApplyCamera(float bob)
