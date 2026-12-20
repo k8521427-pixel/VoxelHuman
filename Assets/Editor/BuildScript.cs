@@ -22,7 +22,7 @@ public static class BuildScript
         EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(ScenePath, true) };
         PlayerSettings.companyName = "Kaktys";
         PlayerSettings.productName = "VoxelHuman";
-        PlayerSettings.bundleVersion = "0.1";
+        PlayerSettings.bundleVersion = "0.2";
         PlayerSettings.SetApplicationIdentifier(
             UnityEditor.Build.NamedBuildTarget.Android, "com.kaktys.voxelhuman");
         AssetDatabase.SaveAssets();
@@ -30,13 +30,23 @@ public static class BuildScript
 
     public static void SetupAndBuildLinux()
     {
+        Build("Builds/Linux/VoxelHuman", BuildTarget.StandaloneLinux64);
+    }
+
+    public static void SetupAndBuildWindows()
+    {
+        Build("Builds/Windows/VoxelHuman.exe", BuildTarget.StandaloneWindows64);
+    }
+
+    static void Build(string location, BuildTarget target)
+    {
         SetupScene();
-        Directory.CreateDirectory("Builds/Linux");
+        Directory.CreateDirectory(Path.GetDirectoryName(location));
         var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
         {
             scenes = new[] { ScenePath },
-            locationPathName = "Builds/Linux/VoxelHuman",
-            target = BuildTarget.StandaloneLinux64,
+            locationPathName = location,
+            target = target,
             options = BuildOptions.None,
         });
         Debug.Log("Build result: " + report.summary.result);

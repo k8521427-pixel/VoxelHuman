@@ -6,7 +6,8 @@
 
 ## Статус
 
-Ранний прототип (v0.1): сцена строится кодом, три воксельных человечка,
+Ранний прототип (v0.2): сцена строится кодом, девять воксельных человечков
+из мелких кубиков 0,08 м,
 ящики и кирпичная стена, физика разлёта вокселей.
 
 ## Управление
@@ -26,9 +27,10 @@
 ## Сборка
 
 Открыть проект в Unity 6000.6.0f1, меню **VoxelHuman → Setup Scene**,
-затем Play. Linux-билд из командной строки:
+затем Play. Билды из командной строки:
 
 ```bash
+Unity -batchmode -quit -projectPath . -executeMethod BuildScript.SetupAndBuildWindows
 Unity -batchmode -quit -projectPath . -executeMethod BuildScript.SetupAndBuildLinux
 ```
 
@@ -43,4 +45,4 @@ Unity -batchmode -quit -projectPath . -executeMethod BuildScript.SetupAndBuildLi
 - Инструменты как в Teardown: кувалда, бомбы, огнемёт
 - Воксельные дома и уровни, цели миссий
 - Люди убегают от взрывов
-- Windows и Android билды
+- Android билд

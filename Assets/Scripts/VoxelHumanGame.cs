@@ -11,7 +11,7 @@ public class VoxelHumanGame : MonoBehaviour
     static Mesh _cube;
     readonly List<GameObject> _humans = new List<GameObject>();
     Camera _cam;
-    float _yaw = 180f, _pitch = -8f;
+    float _yaw = 180f, _pitch = -6f;
     bool _shotMode;
     int _destroyed;
 
@@ -50,7 +50,7 @@ public class VoxelHumanGame : MonoBehaviour
     IEnumerator Shot(float delay, string path)
     {
         yield return new WaitForSeconds(0.6f);
-        Explode(new Vector3(0f, 1.1f, 0f), 1.7f, 8f); // кадр с разлетающимися вокселями
+        Explode(new Vector3(0f, 1.1f, 0f), 1.5f, 7f); // кадр с разлетающимися вокселями
         yield return new WaitForSeconds(delay);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
         ScreenCapture.CaptureScreenshot(path);
@@ -66,6 +66,7 @@ public class VoxelHumanGame : MonoBehaviour
             m = baseMat != null ? new Material(baseMat) : new Material(Shader.Find("Standard"));
             m.color = c;
             m.SetFloat("_Glossiness", 0.08f);
+            m.enableInstancing = true;
             Mats[c] = m;
         }
         return m;
@@ -103,7 +104,7 @@ public class VoxelHumanGame : MonoBehaviour
         _cam.tag = "MainCamera";
         _cam.backgroundColor = new Color(0.62f, 0.76f, 0.92f);
         _cam.clearFlags = CameraClearFlags.SolidColor;
-        _cam.transform.position = new Vector3(0f, 1.9f, 6.2f);
+        _cam.transform.position = new Vector3(0f, 2.2f, 8.4f);
         _cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
 
         var world = new GameObject("World").transform;
@@ -118,11 +119,11 @@ public class VoxelHumanGame : MonoBehaviour
         var wood = new Color(0.62f, 0.45f, 0.28f);
         for (int i = 0; i < 3; i++)
             for (int j = 0; j <= i; j++)
-                VoxelBlock(world, new Vector3(-3.6f + i * 0.62f, 0.31f + j * 0.62f, -1.5f), 0.6f, wood);
+                VoxelBlock(world, new Vector3(-4.8f + i * 0.62f, 0.31f + j * 0.62f, -1.5f), 0.6f, wood);
         var brick = new Color(0.62f, 0.30f, 0.24f);
         for (int x = 0; x < 8; x++)
         for (int y = 0; y < 5; y++)
-            VoxelBlock(world, new Vector3(2.6f + x * 0.42f, 0.21f + y * 0.42f, -2.4f), 0.4f,
+            VoxelBlock(world, new Vector3(3.6f + x * 0.42f, 0.21f + y * 0.42f, -2.4f), 0.4f,
                 Color.Lerp(brick, Color.white, Random.Range(0f, 0.12f)));
     }
 
@@ -137,43 +138,75 @@ public class VoxelHumanGame : MonoBehaviour
     {
         foreach (var h in _humans) if (h) Destroy(h);
         _humans.Clear();
-        _humans.Add(BuildHuman(new Vector3(0f, 0f, 0f),
-            new Color(0.85f, 0.25f, 0.22f), new Color(0.16f, 0.22f, 0.45f), new Color(0.25f, 0.16f, 0.10f)));
-        _humans.Add(BuildHuman(new Vector3(-1.6f, 0f, -0.6f),
-            new Color(0.20f, 0.55f, 0.85f), new Color(0.25f, 0.25f, 0.28f), new Color(0.08f, 0.08f, 0.08f)));
-        _humans.Add(BuildHuman(new Vector3(1.6f, 0f, -0.6f),
-            new Color(0.25f, 0.70f, 0.35f), new Color(0.45f, 0.32f, 0.18f), new Color(0.75f, 0.60f, 0.25f)));
+        // 9 человечков сеткой 3x3, у каждого свои цвета
+        var shirts = new[]
+        {
+            new Color(0.85f, 0.25f, 0.22f), new Color(0.20f, 0.55f, 0.85f),
+            new Color(0.25f, 0.70f, 0.35f), new Color(0.95f, 0.75f, 0.20f),
+            new Color(0.60f, 0.30f, 0.85f), new Color(0.95f, 0.50f, 0.15f),
+            new Color(0.20f, 0.80f, 0.80f), new Color(0.90f, 0.40f, 0.65f),
+            new Color(0.92f, 0.92f, 0.92f),
+        };
+        var pants = new[]
+        {
+            new Color(0.16f, 0.22f, 0.45f), new Color(0.25f, 0.25f, 0.28f),
+            new Color(0.45f, 0.32f, 0.18f), new Color(0.20f, 0.35f, 0.25f),
+            new Color(0.15f, 0.15f, 0.20f), new Color(0.35f, 0.25f, 0.45f),
+            new Color(0.50f, 0.20f, 0.20f), new Color(0.25f, 0.40f, 0.55f),
+            new Color(0.30f, 0.30f, 0.35f),
+        };
+        var hairs = new[]
+        {
+            new Color(0.25f, 0.16f, 0.10f), new Color(0.08f, 0.08f, 0.08f),
+            new Color(0.75f, 0.60f, 0.25f), new Color(0.45f, 0.25f, 0.12f),
+            new Color(0.10f, 0.10f, 0.12f), new Color(0.65f, 0.40f, 0.20f),
+            new Color(0.85f, 0.70f, 0.40f), new Color(0.30f, 0.18f, 0.10f),
+            new Color(0.55f, 0.55f, 0.58f),
+        };
+        int n = 0;
+        for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 3; col++, n++)
+            _humans.Add(BuildHuman(
+                new Vector3((col - 1) * 1.9f, 0f, -row * 1.9f),
+                shirts[n], pants[n], hairs[n]));
     }
 
-    // Человечек ~1.8 м из вокселей 0.12 м
+    // Человечек ~1.84 м из мелких вокселей 0.08 м
     GameObject BuildHuman(Vector3 at, Color shirt, Color pants, Color hair)
     {
         var root = new GameObject("VoxelHuman");
         root.transform.position = at;
         var skin = new Color(0.96f, 0.76f, 0.60f);
-        const float v = 0.12f;
+        const float v = 0.08f;
         void Box(int x0, int x1, int y0, int y1, int z0, int z1, Color c)
         {
             for (int x = x0; x <= x1; x++)
             for (int y = y0; y <= y1; y++)
             for (int z = z0; z <= z1; z++)
+            {
+                // Полностью внутренние воксели не видны — пропускаем ради производительности
+                bool shell = x == x0 || x == x1 || y == y0 || y == y1 || z == z0 || z == z1;
+                if (!shell) continue;
+                // Оттенок квантуем в 4 ступени, чтобы материалы делились и работал инстансинг
+                float shade = Random.Range(0, 4) * 0.02f;
                 VoxelBlock(root.transform, new Vector3(x * v, y * v + v / 2f, z * v),
-                    v * 0.96f, Color.Lerp(c, Color.black, Random.Range(0f, 0.06f)));
+                    v * 0.96f, Color.Lerp(c, Color.black, shade));
+            }
         }
-        Box(-2, -1, 0, 6, -1, 0, pants);          // левая нога
-        Box(1, 2, 0, 6, -1, 0, pants);            // правая нога
-        Box(-2, -1, 0, 0, 1, 1, Color.black);     // ботинки
-        Box(1, 2, 0, 0, 1, 1, Color.black);
-        Box(-2, 2, 7, 11, -1, 1, shirt);          // торс
-        Box(-4, -3, 7, 11, -1, 0, shirt);         // руки
-        Box(3, 4, 7, 11, -1, 0, shirt);
-        Box(-4, -3, 5, 6, -1, 0, skin);           // кисти
-        Box(3, 4, 5, 6, -1, 0, skin);
-        Box(-2, 2, 12, 15, -2, 2, skin);          // голова
-        Box(-2, 2, 16, 16, -2, 2, hair);          // волосы сверху
-        Box(-2, 2, 14, 15, -2, -2, hair);         // волосы сзади
-        Box(-1, -1, 14, 14, 2, 2, Color.black);   // глаза
-        Box(1, 1, 14, 14, 2, 2, Color.black);
+        Box(-3, -1, 0, 9, -1, 1, pants);          // левая нога
+        Box(1, 3, 0, 9, -1, 1, pants);            // правая нога
+        Box(-3, -1, 0, 0, 2, 2, Color.black);     // ботинки
+        Box(1, 3, 0, 0, 2, 2, Color.black);
+        Box(-3, 3, 10, 16, -1, 1, shirt);         // торс
+        Box(-5, -4, 10, 16, -1, 0, shirt);        // руки
+        Box(4, 5, 10, 16, -1, 0, shirt);
+        Box(-5, -4, 8, 9, -1, 0, skin);           // кисти
+        Box(4, 5, 8, 9, -1, 0, skin);
+        Box(-2, 2, 17, 21, -2, 2, skin);          // голова
+        Box(-2, 2, 22, 22, -2, 2, hair);          // волосы сверху
+        Box(-2, 2, 19, 21, -2, -2, hair);         // волосы сзади
+        Box(-1, -1, 19, 19, 2, 2, Color.black);   // глаза
+        Box(1, 1, 19, 19, 2, 2, Color.black);
         return root;
     }
 
