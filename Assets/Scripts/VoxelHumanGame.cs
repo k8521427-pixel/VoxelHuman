@@ -14,6 +14,11 @@ using UnityEngine;
 // v0.7: часть без опоры не рассыпается по одному вокселю, а отделяется и
 // падает всей частью одним твёрдым куском с вращением (торс, кусок стены,
 // ящик); при жёстком ударе об землю кусок раскалывается на обломки.
+// v0.8: с отвалившимися кусками и обломками можно взаимодействовать дальше —
+// молоток, дробовик и взрыв ломают упавшие куски на меньшие и крошат кучу
+// обломков. Оптимизация: один коллайдер земли вместо сотен, тени легче,
+// обрушение считается только по затронутой структуре, застывшие тела
+// убираются из физики, пыль без rigidbody.
 public class VoxelHumanGame : MonoBehaviour
 {
     static readonly Dictionary<Color, Material> Mats = new Dictionary<Color, Material>();
@@ -38,6 +43,7 @@ public class VoxelHumanGame : MonoBehaviour
     int _destroyed;
     float _kick;
     bool _collapseQueued;
+    readonly HashSet<Transform> _pendingCollapseRoots = new HashSet<Transform>();
 
     // Игрок
     Vector3 _playerPos = new Vector3(0f, 0f, 8.6f);
@@ -58,7 +64,21 @@ public class VoxelHumanGame : MonoBehaviour
     float _recoil;                    // отдача дробовика 0..1
 
     // Обломки лежат кучей и не исчезают быстро; старые убираем по лимиту.
-    readonly Queue<GameObject> _debris = new Queue<GameObject>();
+    // По куче можно бить дальше: молоток и дробь крошат обломки, взрыв
+    // поднимает их в воздух.
+    readonly List<GameObject> _debris = new List<GameObject>();
+    const int DebrisLimit = 1500;
+    const int ChunkLimit = 160;
+
+    // Пыль и дым — лёгкие частицы без физики (раньше у каждой был rigidbody).
+    class Particle
+    {
+        public GameObject Go;
+        public Vector3 Vel;
+        public Vector3 Scale;
+        public float Age, Life, Gravity;
+    }
+    readonly List<Particle> _particles = new List<Particle>();
 
     bool _shotMode;
     AudioClip _sndThud, _sndCrack, _sndBoom, _sndPop, _sndShot;
@@ -75,6 +95,14 @@ public class VoxelHumanGame : MonoBehaviour
         QualitySettings.vSyncCount = 0;
         Application.targetFrameRate = -1; // без лимита FPS
         Application.runInBackground = true;
+        // Физика полегче: кускам не нужен точный солвер, а хитбоксы на слое 6
+        // вообще не сталкиваются с телами (только ловят рейкасты) — раньше на
+        // каждый обломок вешались IgnoreCollision по всем хитбоксам.
+        Physics.defaultSolverIterations = 6;
+        Physics.defaultSolverVelocityIterations = 1;
+        Physics.sleepThreshold = 0.35f;
+        Physics.IgnoreLayerCollision(6, 0, true);
+        Physics.IgnoreLayerCollision(6, 6, true);
         MakeSounds();
         BuildWorld();
         SpawnHumans();
@@ -132,6 +160,46 @@ public class VoxelHumanGame : MonoBehaviour
             Dust(new Vector3(0f, 0.45f, -1.5f), new Color(0.30f, 0.30f, 0.38f), 14);
             yield return new WaitForSeconds(0.34f);
         }
+        else if (mode == "chunkhit")
+        {
+            // Упавший кусок можно ломать дальше: торс упал, бьём по нему.
+            for (int i = 0; i < _humans.Count; i++)
+                if (_humans[i]) _humans[i].SetActive(i == 4);
+            _playerPos = new Vector3(1.45f, 0.10f, 1.05f);
+            _yaw = 209f; _pitch = 3f;
+            Equip(1);
+            ApplyCamera(0f);
+            yield return new WaitForSeconds(0.6f);
+            Chip(new Vector3(0f, 0.34f, -1.5f), 0.50f);
+            yield return new WaitForSeconds(1.6f); // торс упал и лёг
+            ChunkBody body = null;
+            foreach (var c in _chunks)
+                if (c && c.GetComponent<ChunkBody>() != null)
+                    body = c.GetComponent<ChunkBody>();
+            Vector3 at = body != null ? body.transform.position : new Vector3(0f, 0.4f, -1.5f);
+            _playerPos = at + new Vector3(1.35f, 0.05f, 1.95f);
+            Vector3 dir = (at + Vector3.up * 0.1f)
+                - (_playerPos + Vector3.up * EyeHeight);
+            _yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+            _pitch = -Mathf.Asin(dir.normalized.y) * Mathf.Rad2Deg;
+            ApplyCamera(0f);
+            yield return new WaitForSeconds(0.5f);
+            _swingT = 0f; _swingHitDone = true;
+            Vector3 hitAt = at;
+            if (body != null && body.Voxels.Count > 0)
+            {
+                float bd = float.MaxValue;
+                foreach (var tr in body.Voxels)
+                {
+                    if (tr == null) continue;
+                    float d = (tr.position - (at + Vector3.up * 0.25f)).sqrMagnitude;
+                    if (d < bd) { bd = d; hitAt = tr.position; }
+                }
+            }
+            Chip(hitAt, 0.24f);
+            Dust(hitAt, new Color(0.85f, 0.45f, 0.25f), 16);
+            yield return new WaitForSeconds(0.13f);
+        }
         else
         if (mode == "overview")
         {
@@ -188,7 +256,8 @@ public class VoxelHumanGame : MonoBehaviour
         return m;
     }
 
-    static GameObject Cube(Vector3 pos, Vector3 scale, Color color, Transform parent)
+    static GameObject Cube(Vector3 pos, Vector3 scale, Color color, Transform parent,
+        bool castShadow = true, bool receiveShadow = true)
     {
         if (_cube == null)
         {
@@ -201,7 +270,11 @@ public class VoxelHumanGame : MonoBehaviour
         go.transform.localPosition = pos;
         go.transform.localScale = scale;
         go.AddComponent<MeshFilter>().sharedMesh = _cube;
-        go.AddComponent<MeshRenderer>().sharedMaterial = Mat(color);
+        var renderer = go.AddComponent<MeshRenderer>();
+        renderer.sharedMaterial = Mat(color);
+        if (!castShadow)
+            renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        renderer.receiveShadows = receiveShadow;
         return go;
     }
 
@@ -287,9 +360,9 @@ public class VoxelHumanGame : MonoBehaviour
         RenderSettings.fogColor = new Color(0.74f, 0.82f, 0.92f);
         RenderSettings.fogStartDistance = 28f;
         RenderSettings.fogEndDistance = 80f;
-        QualitySettings.shadowResolution = ShadowResolution.VeryHigh;
-        QualitySettings.shadowDistance = 50f;
-        QualitySettings.shadowCascades = 4;
+        QualitySettings.shadowResolution = ShadowResolution.High;
+        QualitySettings.shadowDistance = 36f;
+        QualitySettings.shadowCascades = 2;
         if (GameObject.Find("Sun") == null)
         {
             var sun = new GameObject("Sun").AddComponent<Light>();
@@ -322,7 +395,11 @@ public class VoxelHumanGame : MonoBehaviour
 
         foreach (var c in _chunks) if (c) Destroy(c);
         _chunks.Clear();
-        while (_debris.Count > 0) { var d = _debris.Dequeue(); if (d) Destroy(d); }
+        foreach (var d in _debris) if (d) Destroy(d);
+        _debris.Clear();
+        foreach (var pt in _particles) if (pt.Go) Destroy(pt.Go);
+        _particles.Clear();
+        _pendingCollapseRoots.Clear();
         if (_worldRoot) Destroy(_worldRoot);
         _worldRoot = new GameObject("World");
         _voxels.RemoveAll(t => t == null || !t.IsChildOf(_worldRoot.transform) && t.parent == null);
@@ -339,13 +416,16 @@ public class VoxelHumanGame : MonoBehaviour
         BuildTrees(world);
         BuildClouds(world);
 
-        // Ящики из вокселей 0,1 м — пирамида слева
+        // Ящики из вокселей 0,1 м — пирамида слева. Каждая структура — свой
+        // под-корень: обрушение считается только по ней, а не по всему миру.
+        var crates = SubRoot(world, "Crates");
         var wood = new Color(0.62f, 0.45f, 0.28f);
         var woodDark = new Color(0.48f, 0.34f, 0.20f);
         for (int i = 0; i < 3; i++)
         for (int j = 0; j <= i; j++)
-            VoxelCrate(world, new Vector3(-4.8f + i * 0.62f, 0.3f + j * 0.62f, -1.5f), 0.6f, wood, woodDark);
+            VoxelCrate(crates, new Vector3(-4.8f + i * 0.62f, 0.3f + j * 0.62f, -1.5f), 0.6f, wood, woodDark);
         // Кирпичная стена справа
+        var wallRoot = SubRoot(world, "BrickWall");
         var brick = new Color(0.62f, 0.30f, 0.24f);
         var brickDark = Color.Lerp(brick, Color.black, 0.10f);
         var mortar = new Color(0.78f, 0.74f, 0.68f);
@@ -353,7 +433,7 @@ public class VoxelHumanGame : MonoBehaviour
         for (int y = 0; y < 20; y++)
         {
             Color c = y % 5 == 4 ? mortar : ((x + y) & 1) == 0 ? brick : brickDark;
-            VoxelBlock(world, new Vector3(3.6f + x * 0.1f, 0.05f + y * 0.1f, -2.4f), 0.1f, c);
+            VoxelBlock(wallRoot, new Vector3(3.6f + x * 0.1f, 0.05f + y * 0.1f, -2.4f), 0.1f, c);
         }
         // Красные бочки: взрываются, если их разбить
         BuildBarrel(world, new Vector3(-3.4f, 0f, 1.8f));
@@ -366,6 +446,13 @@ public class VoxelHumanGame : MonoBehaviour
         AddHitBox(world, new Vector3(-4.2f, 0.9f, -1.5f), new Vector3(2.2f, 1.9f, 0.8f));
         AddHitBox(world, new Vector3(5.15f, 1.0f, -2.4f), new Vector3(3.3f, 2.1f, 0.3f));
         AddHitBox(world, new Vector3(0f, 2.2f, -7.8f), new Vector3(15f, 4.6f, 0.7f));
+    }
+
+    static Transform SubRoot(Transform world, string name)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(world, false);
+        return go.transform;
     }
 
     void BuildGround(Transform world)
@@ -387,9 +474,14 @@ public class VoxelHumanGame : MonoBehaviour
                 c = ((x + z) & 1) == 0 ? sidewalk : sidewalk2;
             else // газон, где стоят люди
                 c = ((x * 7 + z * 13) & 3) == 0 ? grass2 : grass;
-            Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world)
-                .AddComponent<BoxCollider>();
+            Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world,
+                castShadow: false);
         }
+        // Один коллайдер земли вместо 728 — физика заметно легче.
+        var ground = new GameObject("ground");
+        ground.transform.SetParent(world, false);
+        ground.transform.localPosition = new Vector3(0f, -0.25f, 1f);
+        ground.AddComponent<BoxCollider>().size = new Vector3(28f, 0.5f, 26f);
     }
 
     // Оттенок по хэшу: квантуем, чтобы не плодить материалы.
@@ -407,6 +499,7 @@ public class VoxelHumanGame : MonoBehaviour
     // светлая стена — дыра от взрыва показывает «начинку» с рваными краями.
     void BuildBuilding(Transform world)
     {
+        world = SubRoot(world, "Building");
         var wall = new Color(1.0f, 0.90f, 0.58f);
         var baseGrey = new Color(0.72f, 0.72f, 0.70f);
         var glass = new Color(0.42f, 0.58f, 0.72f);
@@ -498,7 +591,8 @@ public class VoxelHumanGame : MonoBehaviour
             else { x = -8f + (float)rng.NextDouble() * 16f; z = -6.2f + (float)rng.NextDouble() * 8.6f; }
             float h = 0.11f + (float)rng.NextDouble() * 0.20f;
             var blade = Cube(new Vector3(x, h / 2f, z),
-                new Vector3(0.055f, h, 0.055f), greens[rng.Next(greens.Length)], world);
+                new Vector3(0.055f, h, 0.055f), greens[rng.Next(greens.Length)], world,
+                castShadow: false, receiveShadow: false);
             blade.transform.localRotation = Quaternion.Euler(
                 (float)(rng.NextDouble() * 24 - 12), rng.Next(360),
                 (float)(rng.NextDouble() * 24 - 12));
@@ -518,15 +612,16 @@ public class VoxelHumanGame : MonoBehaviour
         var rng = new System.Random(777);
         foreach (var at in spots)
         {
+            var tree = SubRoot(world, "Tree");
             for (int y = 0; y < 16; y++)
-                VoxelBlock(world, at + new Vector3(0f, 0.075f + y * 0.15f, 0f), 0.15f, trunk);
+                VoxelBlock(tree, at + new Vector3(0f, 0.075f + y * 0.15f, 0f), 0.15f, trunk);
             for (int x = -4; x <= 4; x++)
             for (int y = 0; y <= 6; y++)
             for (int z = -4; z <= 4; z++)
             {
                 float d = (x * x + z * z) / 16f + Mathf.Pow(y - 3f, 2f) / 12f;
                 if (d > 1f || rng.NextDouble() < 0.18) continue;
-                VoxelBlock(world, at + new Vector3(x * 0.22f, 2.5f + y * 0.22f, z * 0.22f),
+                VoxelBlock(tree, at + new Vector3(x * 0.22f, 2.5f + y * 0.22f, z * 0.22f),
                     0.22f, rng.NextDouble() < 0.5 ? leaf : leaf2);
             }
         }
@@ -542,19 +637,22 @@ public class VoxelHumanGame : MonoBehaviour
             int puffs = rng.Next(3, 6);
             for (int p = 0; p < puffs; p++)
                 Cube(at + new Vector3(p * 1.7f - puffs * 0.8f, rng.Next(-1, 2) * 0.4f, 0f),
-                    new Vector3(rng.Next(18, 34) / 10f, 0.8f, 1.6f), white, world);
+                    new Vector3(rng.Next(18, 34) / 10f, 0.8f, 1.6f), white, world,
+                    castShadow: false, receiveShadow: false);
         }
         // Далёкие дома-силуэты
         var far = new Color(0.62f, 0.68f, 0.78f);
         for (int i = 0; i < 9; i++)
         {
             float h = 6f + (i * 37 % 9);
-            Cube(new Vector3(-30f + i * 7.5f, h / 2f, -30f), new Vector3(5.5f, h, 4f), far, world);
+            Cube(new Vector3(-30f + i * 7.5f, h / 2f, -30f), new Vector3(5.5f, h, 4f), far, world,
+                castShadow: false, receiveShadow: false);
         }
     }
 
     void BuildBarrel(Transform world, Vector3 at)
     {
+        world = SubRoot(world, "Barrel");
         var red = new Color(0.78f, 0.18f, 0.14f);
         var redDark = Color.Lerp(red, Color.black, 0.25f);
         const float s = 0.1f;
@@ -569,11 +667,12 @@ public class VoxelHumanGame : MonoBehaviour
                 y == 2 || y == 6 ? redDark : red);
             _barrelVoxels.Add(go.transform);
         }
-        AddHitBox(world, at + new Vector3(0f, 0.45f, 0f), new Vector3(0.55f, 0.95f, 0.55f));
+        AddHitBox(world.parent, at + new Vector3(0f, 0.45f, 0f), new Vector3(0.55f, 0.95f, 0.55f));
     }
 
     void BuildLamp(Transform world, Vector3 at)
     {
+        world = SubRoot(world, "Lamp");
         var pole = new Color(0.25f, 0.27f, 0.30f);
         for (int y = 0; y < 30; y++)
             VoxelBlock(world, at + new Vector3(0f, 0.05f + y * 0.1f, 0f), 0.1f, pole);
@@ -605,6 +704,7 @@ public class VoxelHumanGame : MonoBehaviour
     void AddHitBox(Transform parent, Vector3 pos, Vector3 size)
     {
         var go = new GameObject("hitbox");
+        go.layer = 6; // только рейкасты, с телами не сталкивается
         go.transform.SetParent(parent, false);
         go.transform.localPosition = pos;
         var col = go.AddComponent<BoxCollider>();
@@ -859,6 +959,11 @@ public class VoxelHumanGame : MonoBehaviour
     {
         BuildHammer();
         BuildShotgun();
+        foreach (var r in _cam.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            r.receiveShadows = false;
+        }
         Equip(_weapon);
     }
 
@@ -930,22 +1035,56 @@ public class VoxelHumanGame : MonoBehaviour
         if (_pump) _pump.localPosition = new Vector3(0f, -0.018f, 0.34f - pump * 0.10f);
     }
 
+    HashSet<Transform> InactiveRoots()
+    {
+        HashSet<Transform> set = null;
+        foreach (var h in _humans)
+            if (h && !h.activeInHierarchy)
+                (set ??= new HashSet<Transform>()).Add(h.transform);
+        return set;
+    }
+
+    // Цель вдоль луча прицела: целые воксели, воксели упавших кусков и
+    // обломки из кучи — бить и стрелять можно по всему разрушаемому.
     Transform FindVoxelAlongRay(Vector3 origin, Vector3 dir, float range, out float bestT)
     {
         Transform best = null;
-        bestT = float.MaxValue;
+        float bestDist = float.MaxValue;
+        var inactive = InactiveRoots();
+        void Consider(Transform tr)
+        {
+            if (tr == null) return;
+            Vector3 to = tr.position - origin;
+            float t = Vector3.Dot(to, dir);
+            if (t < 0.15f || t > range || t >= bestDist) return;
+            float perp = (to - dir * t).magnitude;
+            float tol = Mathf.Max(0.065f, tr.lossyScale.x * 0.8f);
+            if (perp > tol) return;
+            best = tr;
+            bestDist = t;
+        }
         foreach (var tr in _voxels)
         {
             if (tr == null) continue;
-            Vector3 to = tr.position - origin;
-            float t = Vector3.Dot(to, dir);
-            if (t < 0.15f || t > range || t >= bestT) continue;
-            float perp = (to - dir * t).magnitude;
-            float tol = Mathf.Max(0.065f, tr.localScale.x * 0.8f);
-            if (perp > tol) continue;
-            best = tr;
-            bestT = t;
+            if (inactive != null && _voxelRoot.TryGetValue(tr, out var root)
+                && inactive.Contains(root)) continue;
+            Consider(tr);
         }
+        foreach (var c in _chunks)
+        {
+            if (!c) continue;
+            var body = c.GetComponent<ChunkBody>();
+            if (body == null || body.Broken) continue;
+            // Быстрая отсечка по сфере куска, чтобы не перебирать все воксели.
+            Vector3 to = c.transform.position - origin;
+            float t = Vector3.Dot(to, dir);
+            if (t < -body.Radius || t > range + body.Radius) continue;
+            if ((to - dir * Mathf.Max(t, 0f)).magnitude > body.Radius + 0.1f) continue;
+            foreach (var tr in body.Voxels) Consider(tr);
+        }
+        foreach (var d in _debris)
+            if (d) Consider(d.transform);
+        bestT = bestDist;
         return best;
     }
 
@@ -982,29 +1121,21 @@ public class VoxelHumanGame : MonoBehaviour
         }
     }
 
-    // Удар: цель по самим вокселям вдоль луча прицела (надёжно, как в v0.4).
+    // Удар: цель по самим вокселям вдоль луча прицела (надёжно, как в v0.4),
+    // включая упавшие куски и обломки.
     void HammerHit()
     {
         Vector3 origin = _cam.transform.position;
         Vector3 dir = _cam.transform.forward;
-        Transform best = null;
-        float bestT = float.MaxValue;
-        foreach (var tr in _voxels)
-        {
-            if (tr == null) continue;
-            Vector3 to = tr.position - origin;
-            float t = Vector3.Dot(to, dir);
-            if (t < 0.15f || t > HammerReach || t >= bestT) continue;
-            float perp = (to - dir * t).magnitude;
-            float tol = Mathf.Max(0.065f, tr.localScale.x * 0.8f);
-            if (perp > tol) continue;
-            best = tr;
-            bestT = t;
-        }
+        var best = FindVoxelAlongRay(origin, dir, HammerReach, out float bestT);
         if (best != null)
         {
+            // Блокирует только не-разрушаемое (земля, крыша): коллайдеры
+            // кусков, обломков и хитбоксов удар не останавливают.
             if (Physics.Raycast(origin, dir, out var block, bestT - 0.12f)
-                && block.collider.gameObject.name != "hitbox")
+                && block.collider.gameObject.name != "hitbox"
+                && block.collider.GetComponentInParent<ChunkBody>() == null
+                && !_debris.Contains(block.collider.gameObject))
             {
                 Play(_sndThud, 0.25f, 0.8f);
                 return;
@@ -1020,106 +1151,303 @@ public class VoxelHumanGame : MonoBehaviour
         if (Physics.Raycast(origin, dir, out var hit, HammerReach)
             && hit.collider.gameObject.name == "hitbox")
         {
-            Transform nearest = null;
-            float nd = 0.5f;
-            foreach (var tr in _voxels)
-            {
-                if (tr == null) continue;
-                float d = Vector3.Distance(tr.position, hit.point);
-                if (d < nd) { nd = d; nearest = tr; }
-            }
-            if (nearest != null)
-            {
-                Chip(nearest.position, ChipRadius);
-                Dust(nearest.position, Color.gray, 10);
-                Play(_sndCrack, 0.7f);
-                _kick = 0.55f;
-                return;
-            }
+            Chip(hit.point, ChipRadius);
+            Dust(hit.point, Color.gray, 10);
+            Play(_sndCrack, 0.7f);
+            _kick = 0.55f;
+            return;
         }
         Play(_sndPop, 0.12f, 0.6f); // свист мимо
     }
 
-    // Пыль и мелкие крошки в точке удара.
+    // Пыль и мелкие крошки в точке удара: лёгкие частицы без физики.
     void Dust(Vector3 at, Color color, int count)
     {
         for (int i = 0; i < count; i++)
-        {
-            float s = Random.Range(0.015f, 0.045f);
-            var go = Cube(at, Vector3.one * s,
-                Color.Lerp(color, Color.white, Random.Range(0f, 0.35f)), null);
-            var rb = go.AddComponent<Rigidbody>();
-            rb.mass = 0.05f;
-            rb.AddForce(Random.insideUnitSphere * 1.6f + Vector3.up * 1.2f, ForceMode.Impulse);
-            rb.AddTorque(Random.insideUnitSphere * 8f, ForceMode.Impulse);
-            StartCoroutine(ShrinkAndDestroy(go, Random.Range(0.5f, 0.9f)));
-        }
+            SpawnParticle(at, Random.Range(0.015f, 0.045f),
+                Color.Lerp(color, Color.white, Random.Range(0f, 0.35f)),
+                Random.insideUnitSphere * 1.6f + Vector3.up * 1.2f,
+                Random.Range(0.5f, 0.9f), 0.6f);
     }
 
-    IEnumerator ShrinkAndDestroy(GameObject go, float life)
+    void SpawnParticle(Vector3 at, float size, Color color, Vector3 vel,
+        float life, float gravity)
     {
-        yield return new WaitForSeconds(life * 0.7f);
-        float t = 0f;
-        Vector3 start = go.transform.localScale;
-        while (t < life * 0.3f && go)
+        if (_particles.Count > 350) return;
+        var go = Cube(at, Vector3.one * size, color, null,
+            castShadow: false, receiveShadow: false);
+        _particles.Add(new Particle
         {
-            t += Time.deltaTime;
-            go.transform.localScale = start * Mathf.Max(0f, 1f - t / (life * 0.3f));
-            yield return null;
-        }
-        if (go) Destroy(go);
+            Go = go, Vel = vel, Scale = Vector3.one * size,
+            Age = 0f, Life = life, Gravity = gravity,
+        });
     }
 
+    void UpdateParticles(float dt)
+    {
+        for (int i = _particles.Count - 1; i >= 0; i--)
+        {
+            var pt = _particles[i];
+            pt.Age += dt;
+            if (pt.Age >= pt.Life || pt.Go == null)
+            {
+                if (pt.Go) Destroy(pt.Go);
+                _particles.RemoveAt(i);
+                continue;
+            }
+            pt.Vel.y -= 9.8f * pt.Gravity * dt;
+            pt.Go.transform.position += pt.Vel * dt;
+            float k = pt.Age > pt.Life * 0.7f
+                ? 1f - (pt.Age - pt.Life * 0.7f) / (pt.Life * 0.3f) : 1f;
+            pt.Go.transform.localScale = pt.Scale * Mathf.Max(0.01f, k);
+        }
+    }
+
+    // Удар по точке: целые воксели, упавшие куски и обломки — всё ломается.
+    // Порядок важен: сначала обломки, потом куски и целые, чтобы новые
+    // обломки от этого же удара не раскрошились повторно.
     public void Chip(Vector3 point, float radius)
     {
-        if (Detach(point, radius, 0.7f) > 0) { QueueCollapse(); return; }
+        int n = DamageDebris(point, radius, 0.7f, false);
+        n += DamageChunks(point, radius, 0.7f, false);
+        n += Detach(point, radius, 0.7f);
+        if (n > 0) { QueueCollapse(); return; }
+        // Прицел между вокселями: ломаем ближайший разрушаемый в радиусе.
         Transform nearest = null;
         float nd = radius + 0.35f;
-        foreach (var tr in _voxels)
+        void Consider(Transform tr)
         {
-            if (tr == null) continue;
+            if (tr == null) return;
             float d = Vector3.Distance(tr.position, point);
             if (d < nd) { nd = d; nearest = tr; }
         }
-        if (nearest != null) { Detach(nearest.position, 0.01f, 0.7f); QueueCollapse(); }
+        var inactive = InactiveRoots();
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            if (inactive != null && _voxelRoot.TryGetValue(tr, out var root)
+                && inactive.Contains(root)) continue;
+            Consider(tr);
+        }
+        foreach (var c in _chunks)
+        {
+            if (!c) continue;
+            var body = c.GetComponent<ChunkBody>();
+            if (body == null || body.Broken) continue;
+            if (Vector3.Distance(c.transform.position, point) > nd + body.Radius) continue;
+            foreach (var tr in body.Voxels) Consider(tr);
+        }
+        foreach (var d in _debris) if (d) Consider(d.transform);
+        if (nearest != null)
+        {
+            Vector3 at = nearest.position;
+            DamageDebris(at, 0.01f, 0.7f, false);
+            DamageChunks(at, 0.01f, 0.7f, false);
+            Detach(at, 0.01f, 0.7f);
+            QueueCollapse();
+        }
     }
 
     public void ExplodeAt(Vector3 center, float radius, float force)
     {
+        DamageDebris(center, radius, force, true);
+        DamageChunks(center, radius, force, true);
         Detach(center, radius, force);
         _flash.transform.position = center + Vector3.up * 0.4f;
         _flash.intensity = 6f;
         Play(_sndBoom, 1f);
         _kick = Mathf.Max(_kick, 1.4f);
-        // Дым и искры
+        // Дым и искры — частицы без физики
         for (int i = 0; i < 22; i++)
         {
-            float s = Random.Range(0.08f, 0.22f);
             var c = i < 7 ? new Color(1f, 0.62f, 0.25f) : new Color(0.32f, 0.31f, 0.30f);
-            var go = Cube(center + Random.insideUnitSphere * 0.5f, Vector3.one * s, c, null);
-            var rb = go.AddComponent<Rigidbody>();
-            rb.mass = 0.05f;
-            rb.useGravity = i < 7;
-            rb.AddForce(Random.insideUnitSphere * 3.2f + Vector3.up * 2.6f, ForceMode.Impulse);
-            StartCoroutine(ShrinkAndDestroy(go, Random.Range(0.7f, 1.5f)));
+            SpawnParticle(center + Random.insideUnitSphere * 0.5f,
+                Random.Range(0.08f, 0.22f), c,
+                Random.insideUnitSphere * 3.2f + Vector3.up * 2.6f,
+                Random.Range(0.7f, 1.5f), i < 7 ? 1f : 0.15f);
         }
         QueueCollapse();
+    }
+
+    static bool InRagged(Vector3 p, Vector3 center, float radius)
+    {
+        Vector3 dir = p - center;
+        float ragged = radius * (0.70f + 0.58f * RaggedNoise(dir, center)
+            + 0.16f * Mathf.Sin(p.x * 6.3f + p.y * 8.1f + p.z * 4.7f));
+        return dir.sqrMagnitude <= ragged * ragged;
+    }
+
+    // Урон по упавшим кускам: воксели в радиусе отламываются обломками,
+    // остаток куска переформировывается в меньшие куски (лежавший на земле
+    // и не потерявший опору остаётся лежать, потерявший — падает).
+    int DamageChunks(Vector3 center, float radius, float force, bool explosion)
+    {
+        int count = 0;
+        for (int ci = _chunks.Count - 1; ci >= 0; ci--)
+        {
+            var go = _chunks[ci];
+            if (!go) { _chunks.RemoveAt(ci); continue; }
+            var body = go.GetComponent<ChunkBody>();
+            if (body == null || body.Broken) continue;
+            if (Vector3.Distance(go.transform.position, center) > radius + body.Radius)
+                continue;
+            var hit = new List<Transform>();
+            var rest = new List<Transform>();
+            foreach (var tr in body.Voxels)
+            {
+                if (tr == null) continue;
+                if (InRagged(tr.position, center, radius)) hit.Add(tr);
+                else rest.Add(tr);
+            }
+            if (hit.Count == 0) continue;
+            count += hit.Count;
+            _destroyed += hit.Count;
+            var rb = go.GetComponent<Rigidbody>();
+            Vector3 vel = rb ? rb.velocity : Vector3.zero;
+            Vector3 ang = rb ? rb.angularVelocity : Vector3.zero;
+            bool wasSettled = body.Settled;
+            float breakSpeed = body.BreakSpeed;
+            Quaternion frame = go.transform.rotation;
+            var barrelSet = body.BarrelVoxels;
+            body.Broken = true;
+            foreach (var tr in hit) tr.SetParent(null, true);
+            foreach (var tr in rest) tr.SetParent(null, true);
+            _chunks.RemoveAt(ci);
+            Destroy(go);
+            bool barrelHit = false;
+            foreach (var tr in hit)
+            {
+                if (barrelSet != null && barrelSet.Remove(tr)) barrelHit = true;
+                MakeDebris(tr, tr.position - center, radius, force, vel);
+            }
+            if (barrelHit) StartCoroutine(BarrelBoom(center));
+            foreach (var group in ClusterByAdjacency(rest, 650))
+            {
+                if (group.Count <= 2)
+                {
+                    foreach (var tr in group)
+                        MakeDebris(tr, Random.insideUnitSphere * 0.2f, 1f, 0.3f, vel);
+                    continue;
+                }
+                Vector3 gc = CentroidOf(group);
+                Vector3 gv = explosion
+                    ? vel + (gc - center).normalized * Mathf.Clamp(force * 0.16f, 0f, 2.4f)
+                        + Vector3.up * 0.6f
+                    : vel * 0.4f;
+                Vector3 ga = ang * 0.6f
+                    + (explosion ? Random.insideUnitSphere * 0.5f : Vector3.zero);
+                bool settled = wasSettled && !explosion && TouchesGround(group);
+                var subBarrel = new HashSet<Transform>();
+                if (barrelSet != null)
+                    foreach (var tr in group)
+                        if (barrelSet.Contains(tr)) subBarrel.Add(tr);
+                MakeChunk(group, gv, ga, breakSpeed, settled, subBarrel, frame, true);
+            }
+        }
+        return count;
+    }
+
+    static bool TouchesGround(List<Transform> group)
+    {
+        foreach (var tr in group)
+            if (tr.position.y - tr.lossyScale.x * 0.5f < 0.09f) return true;
+        return false;
+    }
+
+    // Урон по куче обломков: удар крошит обломок на мелкие биты, взрыв
+    // поднимает обломки в воздух (застывшие снова получают физику).
+    int DamageDebris(Vector3 center, float radius, float force, bool explosion)
+    {
+        int count = 0;
+        for (int i = _debris.Count - 1; i >= 0; i--)
+        {
+            var go = _debris[i];
+            if (!go) { _debris.RemoveAt(i); continue; }
+            Vector3 p = go.transform.position;
+            if (!InRagged(p, center, radius)) continue;
+            count++;
+            if (explosion)
+            {
+                var rb = go.GetComponent<Rigidbody>();
+                if (rb == null)
+                {
+                    rb = go.AddComponent<Rigidbody>();
+                    float vs = go.transform.localScale.x;
+                    rb.mass = Mathf.Max(0.15f, vs * vs * vs * 220f);
+                    rb.drag = 0.35f;
+                    rb.angularDrag = 0.6f;
+                    rb.sleepThreshold = 0.35f;
+                }
+                rb.isKinematic = false;
+                Vector3 dir = p - center;
+                float falloff = radius > 0.01f
+                    ? 1f - Mathf.Clamp01(dir.magnitude / radius) : 0f;
+                rb.velocity += (dir.normalized + Vector3.up * 0.35f)
+                    * force * (0.25f + falloff * 0.75f)
+                    / (1f + go.transform.localScale.x * 4f);
+                rb.angularVelocity += Random.insideUnitSphere * 5f;
+                StartCoroutine(SettleDebris(go, rb));
+            }
+            else
+            {
+                _destroyed++;
+                float size = go.transform.localScale.x;
+                var color = go.GetComponent<MeshRenderer>().sharedMaterial.color;
+                _debris.RemoveAt(i);
+                Destroy(go);
+                if (size >= 0.09f)
+                    for (int k = 0; k < 3; k++)
+                        SpawnDebrisBit(p + Random.insideUnitSphere * size * 0.4f,
+                            Random.Range(0.035f, 0.07f),
+                            Shade(color, Random.Range(0, 100000)),
+                            Random.insideUnitSphere * 1.1f + Vector3.up * 1.4f);
+            }
+        }
+        return count;
+    }
+
+    void SpawnDebrisBit(Vector3 at, float size, Color color, Vector3 vel)
+    {
+        var bit = Cube(at, Vector3.one * size, color, null, castShadow: false);
+        bit.AddComponent<BoxCollider>();
+        var rb = bit.AddComponent<Rigidbody>();
+        rb.mass = 0.2f;
+        rb.drag = 0.35f;
+        rb.sleepThreshold = 0.35f;
+        rb.velocity = vel;
+        rb.angularVelocity = Random.insideUnitSphere * 6f;
+        _debris.Add(bit);
+        TrimDebris();
+        StartCoroutine(SettleDebris(bit, rb));
+    }
+
+    void TrimDebris()
+    {
+        while (_debris.Count > DebrisLimit)
+        {
+            var old = _debris[0];
+            _debris.RemoveAt(0);
+            if (old) Destroy(old);
+        }
     }
 
     int Detach(Vector3 center, float radius, float force)
     {
         int count = 0;
         var barrelHits = new List<Vector3>();
+        var inactive = InactiveRoots();
         for (int i = _voxels.Count - 1; i >= 0; i--)
         {
             var tr = _voxels[i];
             if (tr == null) { _voxels.RemoveAt(i); continue; }
             Vector3 p = tr.position;
             Vector3 dir = p - center;
-            // Рваные края дыры: радиус гуляет по направлению, как на референсе
-            float ragged = radius * (0.70f + 0.58f * RaggedNoise(dir, center)
-                + 0.16f * Mathf.Sin(p.x * 6.3f + p.y * 8.1f + p.z * 4.7f));
-            if (dir.sqrMagnitude > ragged * ragged) continue;
+            if (!InRagged(p, center, radius)) continue;
+            if (_voxelRoot.TryGetValue(tr, out var root) && root != null)
+            {
+                if (inactive != null && inactive.Contains(root)) continue;
+                _pendingCollapseRoots.Add(root);
+            }
             _voxels.RemoveAt(i);
             count++;
             if (_barrelVoxels.Remove(tr) && barrelHits.Count == 0)
@@ -1159,8 +1487,9 @@ public class VoxelHumanGame : MonoBehaviour
         go.transform.SetParent(null, true);
         var col = go.GetComponent<BoxCollider>();
         if (col == null) col = go.AddComponent<BoxCollider>();
-        foreach (var hb in _hitBoxes)
-            if (hb) Physics.IgnoreCollision(col, hb, true);
+        if (tr.lossyScale.x < 0.12f)
+            go.GetComponent<MeshRenderer>().shadowCastingMode =
+                UnityEngine.Rendering.ShadowCastingMode.Off;
         var rb = go.AddComponent<Rigidbody>();
         rb.velocity = inheritVelocity;
         float vs = tr.localScale.x;
@@ -1174,30 +1503,16 @@ public class VoxelHumanGame : MonoBehaviour
         rb.AddTorque(Random.insideUnitSphere * 5f, ForceMode.Impulse);
         // Обломки остаются кучей на земле, как на референсе: не исчезают
         // быстро, засыпают и застывают; убираем только самые старые по лимиту.
-        _debris.Enqueue(go);
-        if (vs >= 0.18f)
+        _debris.Add(go);
+        if (vs >= 0.18f && _debris.Count < DebrisLimit * 3 / 4)
         {
             var debrisColor = go.GetComponent<MeshRenderer>().sharedMaterial.color;
-            for (int i = 0; i < 2; i++)
-            {
-                var chunk = Cube(go.transform.position + Random.insideUnitSphere * 0.10f,
-                    Vector3.one * Random.Range(0.07f, 0.11f),
-                    Shade(debrisColor, Random.Range(0, 100000)), null);
-                chunk.AddComponent<BoxCollider>();
-                var crb = chunk.AddComponent<Rigidbody>();
-                crb.mass = 0.3f;
-                crb.drag = 0.35f;
-                crb.velocity = rb.velocity * 0.7f + Random.insideUnitSphere * 0.8f;
-                crb.AddTorque(Random.insideUnitSphere * 6f, ForceMode.Impulse);
-                _debris.Enqueue(chunk);
-                StartCoroutine(SettleDebris(chunk, crb));
-            }
+            SpawnDebrisBit(go.transform.position + Random.insideUnitSphere * 0.10f,
+                Random.Range(0.07f, 0.11f),
+                Shade(debrisColor, Random.Range(0, 100000)),
+                rb.velocity * 0.7f + Random.insideUnitSphere * 0.8f);
         }
-        while (_debris.Count > 3000)
-        {
-            var old = _debris.Dequeue();
-            if (old) Destroy(old);
-        }
+        TrimDebris();
         StartCoroutine(SettleDebris(go, rb));
     }
 
@@ -1207,15 +1522,16 @@ public class VoxelHumanGame : MonoBehaviour
         float waited = 0f;
         while (go && rb && waited < 7f)
         {
-            if (rb.velocity.sqrMagnitude < 0.06f && rb.angularVelocity.sqrMagnitude < 0.3f)
+            if (rb.IsSleeping()
+                || rb.velocity.sqrMagnitude < 0.06f && rb.angularVelocity.sqrMagnitude < 0.3f)
             {
-                rb.isKinematic = true; // куча застыла, физику больше не грузит
+                Destroy(rb); // куча застыла, тела в физике больше нет
                 yield break;
             }
             waited += 0.25f;
             yield return new WaitForSeconds(0.25f);
         }
-        if (go && rb) rb.isKinematic = true;
+        if (go && rb) Destroy(rb);
     }
 
     // ---------- Обрушение: часть без опоры падает ВСЕЙ ЧАСТЬЮ ----------
@@ -1229,6 +1545,9 @@ public class VoxelHumanGame : MonoBehaviour
         public List<Transform> Voxels;
         public float BreakSpeed;
         public bool HasBarrel;
+        public HashSet<Transform> BarrelVoxels;
+        public float Radius;
+        public bool Settled;
         public float BornAt;
         public bool Broken;
         void OnCollisionEnter(Collision c)
@@ -1239,7 +1558,7 @@ public class VoxelHumanGame : MonoBehaviour
 
     void QueueCollapse()
     {
-        if (_collapseQueued) return;
+        if (_collapseQueued || _pendingCollapseRoots.Count == 0) return;
         _collapseQueued = true;
         StartCoroutine(CollapseSoon());
     }
@@ -1248,7 +1567,9 @@ public class VoxelHumanGame : MonoBehaviour
     {
         yield return new WaitForSeconds(0.08f);
         _collapseQueued = false;
-        Collapse();
+        var roots = new HashSet<Transform>(_pendingCollapseRoots);
+        _pendingCollapseRoots.Clear();
+        Collapse(roots);
     }
 
     // Соседство вокселей: касаются или почти касаются друг друга.
@@ -1289,17 +1610,23 @@ public class VoxelHumanGame : MonoBehaviour
         return adj;
     }
 
-    void Collapse()
+    // Обрушение считается только по затронутым структурам (человек, стена,
+    // здание...), а не по всем вокселям мира на каждый удар — это был лаг.
+    void Collapse(HashSet<Transform> roots)
     {
         _voxels.RemoveAll(t => t == null);
-        if (_voxels.Count == 0) return;
-        var adj = BuildAdjacency(_voxels);
-        var supported = new bool[_voxels.Count];
+        var subset = new List<Transform>();
+        foreach (var tr in _voxels)
+            if (_voxelRoot.TryGetValue(tr, out var root) && roots.Contains(root))
+                subset.Add(tr);
+        if (subset.Count == 0) return;
+        var adj = BuildAdjacency(subset);
+        var supported = new bool[subset.Count];
         var queue = new Queue<int>();
-        for (int i = 0; i < _voxels.Count; i++)
+        for (int i = 0; i < subset.Count; i++)
         {
-            var tr = _voxels[i];
-            if (tr.position.y - tr.localScale.x * 0.5f < 0.07f)
+            var tr = subset[i];
+            if (tr.position.y - tr.lossyScale.x * 0.5f < 0.07f)
             {
                 supported[i] = true;
                 queue.Enqueue(i);
@@ -1312,12 +1639,12 @@ public class VoxelHumanGame : MonoBehaviour
                 if (!supported[j]) { supported[j] = true; queue.Enqueue(j); }
         }
         // Связные части без опоры — каждая падает одним куском.
-        var seen = new bool[_voxels.Count];
+        var seen = new bool[subset.Count];
         var components = new List<List<Transform>>();
         var supportedVoxels = new List<Transform>();
-        for (int i = 0; i < _voxels.Count; i++)
+        for (int i = 0; i < subset.Count; i++)
         {
-            if (supported[i]) { supportedVoxels.Add(_voxels[i]); continue; }
+            if (supported[i]) { supportedVoxels.Add(subset[i]); continue; }
             if (seen[i]) continue;
             var comp = new List<Transform>();
             var q = new Queue<int>();
@@ -1326,15 +1653,17 @@ public class VoxelHumanGame : MonoBehaviour
             while (q.Count > 0)
             {
                 int cur = q.Dequeue();
-                comp.Add(_voxels[cur]);
+                comp.Add(subset[cur]);
                 foreach (int j in adj[cur])
                     if (!supported[j] && !seen[j]) { seen[j] = true; q.Enqueue(j); }
             }
             components.Add(comp);
         }
         if (components.Count == 0) return;
-        _voxels.Clear();
-        _voxels.AddRange(supportedVoxels);
+        var fallenSet = new HashSet<Transform>();
+        foreach (var comp in components)
+            foreach (var tr in comp) fallenSet.Add(tr);
+        _voxels.RemoveAll(t => fallenSet.Contains(t));
 
         int fallen = 0;
         foreach (var comp in components)
@@ -1391,11 +1720,12 @@ public class VoxelHumanGame : MonoBehaviour
         return w > 0f ? sum / w : Vector3.zero;
     }
 
-    // Режет связную часть на крупные связные куски не больше target вокселей.
+    // Режет на связные куски не больше target вокселей; несвязные части
+    // остаются отдельными кусками, воксели при разрезе не теряются.
     static List<List<Transform>> ClusterByAdjacency(List<Transform> list, int target)
     {
         var groups = new List<List<Transform>>();
-        if (list.Count <= target) { groups.Add(list); return groups; }
+        if (list.Count == 0) return groups;
         var adj = BuildAdjacency(list);
         var used = new bool[list.Count];
         for (int start = 0; start < list.Count; start++)
@@ -1403,14 +1733,16 @@ public class VoxelHumanGame : MonoBehaviour
             if (used[start]) continue;
             var group = new List<Transform>();
             var q = new Queue<int>();
-            used[start] = true;
+            var queued = new HashSet<int> { start };
             q.Enqueue(start);
             while (q.Count > 0 && group.Count < target)
             {
                 int cur = q.Dequeue();
+                if (used[cur]) continue;
+                used[cur] = true;
                 group.Add(list[cur]);
                 foreach (int j in adj[cur])
-                    if (!used[j]) { used[j] = true; q.Enqueue(j); }
+                    if (!used[j] && queued.Add(j)) q.Enqueue(j);
             }
             groups.Add(group);
         }
@@ -1418,8 +1750,12 @@ public class VoxelHumanGame : MonoBehaviour
     }
 
     // Один твёрдый кусок: все воксели части — дети одного тела физики.
+    // Застывший кусок (лежит на земле) тела физики не получает вовсе, пока
+    // его снова не тронут, — куча кусков не грузит физику.
     GameObject MakeChunk(List<Transform> voxels, Vector3 velocity,
-        Vector3 angularVelocity, float breakSpeed)
+        Vector3 angularVelocity, float breakSpeed, bool settled = false,
+        HashSet<Transform> barrelVoxels = null, Quaternion frame = default,
+        bool hasFrame = false)
     {
         voxels.RemoveAll(t => t == null);
         if (voxels.Count == 0) return null;
@@ -1430,58 +1766,71 @@ public class VoxelHumanGame : MonoBehaviour
             return null;
         }
         Vector3 centroid = CentroidOf(voxels);
-        // Рамка куска: поворот человечка, если часть в основном от него,
-        // иначе мировая — так коллайдеры сливаются в крупные коробки.
-        var rootCounts = new Dictionary<Transform, int>();
-        foreach (var tr in voxels)
-            if (_voxelRoot.TryGetValue(tr, out var r) && r != null)
-                rootCounts[r] = rootCounts.TryGetValue(r, out int n) ? n + 1 : 1;
-        Quaternion frame = Quaternion.identity;
-        foreach (var kv in rootCounts)
-            if (kv.Value > voxels.Count / 2 && _worldRoot != null
-                && kv.Key != _worldRoot.transform)
-                frame = kv.Key.rotation;
+        if (!hasFrame)
+        {
+            // Рамка куска: поворот человечка, если часть в основном от него,
+            // иначе мировая — так коллайдеры сливаются в крупные коробки.
+            var rootCounts = new Dictionary<Transform, int>();
+            foreach (var tr in voxels)
+                if (_voxelRoot.TryGetValue(tr, out var r) && r != null)
+                    rootCounts[r] = rootCounts.TryGetValue(r, out int n) ? n + 1 : 1;
+            frame = Quaternion.identity;
+            foreach (var kv in rootCounts)
+                if (kv.Value > voxels.Count / 2 && _worldRoot != null
+                    && kv.Key != _worldRoot.transform)
+                    frame = kv.Key.rotation;
+        }
 
         var go = new GameObject("chunk");
         go.transform.position = centroid;
         go.transform.rotation = frame;
-        bool hasBarrel = false;
+        var barrelSet = barrelVoxels != null
+            ? new HashSet<Transform>(barrelVoxels) : new HashSet<Transform>();
         float mass = 0f;
+        float radius = 0f;
         foreach (var tr in voxels)
         {
-            if (_barrelVoxels.Remove(tr)) hasBarrel = true;
+            if (_barrelVoxels.Remove(tr)) barrelSet.Add(tr);
             _voxelRoot.Remove(tr);
-            float vs = tr.localScale.x;
+            float vs = tr.lossyScale.x;
             mass += Mathf.Max(0.15f, vs * vs * vs * 220f);
+            radius = Mathf.Max(radius, Vector3.Distance(tr.position, centroid) + vs * 0.5f);
             tr.SetParent(go.transform, true);
         }
-        var colliders = AddChunkColliders(go, voxels, centroid, frame);
-        foreach (var col in colliders)
-            foreach (var hb in _hitBoxes)
-                if (hb) Physics.IgnoreCollision(col, hb, true);
-        var rb = go.AddComponent<Rigidbody>();
-        rb.mass = mass;
-        rb.drag = 0.05f;
-        rb.angularDrag = 0.15f;
-        rb.solverIterations = 14;
-        rb.maxDepenetrationVelocity = 3f;
-        rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
-        rb.velocity = velocity;
-        rb.angularVelocity = angularVelocity;
+        AddChunkColliders(go, voxels, centroid, frame);
         var body = go.AddComponent<ChunkBody>();
         body.Game = this;
         body.Voxels = new List<Transform>(voxels);
         body.BreakSpeed = breakSpeed;
-        body.HasBarrel = hasBarrel;
+        body.BarrelVoxels = barrelSet;
+        body.HasBarrel = barrelSet.Count > 0;
+        body.Radius = radius;
+        body.Settled = settled;
         body.BornAt = Time.time;
-        _chunks.Add(go);
-        _debris.Enqueue(go);
-        while (_debris.Count > 3000)
+        if (!settled)
         {
-            var old = _debris.Dequeue();
-            if (old) Destroy(old);
+            var rb = go.AddComponent<Rigidbody>();
+            rb.mass = mass;
+            rb.drag = 0.05f;
+            rb.angularDrag = 0.15f;
+            rb.solverIterations = 6;
+            rb.sleepThreshold = 0.35f;
+            rb.maxDepenetrationVelocity = 3f;
+            rb.velocity = velocity;
+            rb.angularVelocity = angularVelocity;
+            StartCoroutine(SettleChunk(go, rb));
         }
-        StartCoroutine(SettleChunk(go, rb));
+        _chunks.Add(go);
+        while (_chunks.Count > ChunkLimit)
+        {
+            // Убираем самый старый застывший кусок, свежие не трогаем.
+            int idx = _chunks.FindIndex(c => c != null && c != go
+                && c.GetComponent<ChunkBody>() != null
+                && c.GetComponent<ChunkBody>().Settled);
+            if (idx < 0) break;
+            Destroy(_chunks[idx]);
+            _chunks.RemoveAt(idx);
+        }
         return go;
     }
 
@@ -1552,7 +1901,7 @@ public class VoxelHumanGame : MonoBehaviour
                         cells.Remove(min + new Vector3Int(x, y, z));
                     boxes.Add((min, new Vector3Int(dx, dy, dz)));
                 }
-                if (boxes.Count <= 1200)
+                if (boxes.Count <= 350)
                 {
                     foreach (var (min, dims) in boxes)
                     {
@@ -1568,12 +1917,22 @@ public class VoxelHumanGame : MonoBehaviour
                 }
             }
         }
+        // Слишком рваный кусок: одна рамка-коллайдер вместо сотен коробок.
+        // Целиться и ломать его всё равно можно по самим вокселям.
+        var invF = Quaternion.Inverse(frame);
+        Vector3 lo = Vector3.one * float.MaxValue;
+        Vector3 hi = Vector3.one * float.MinValue;
         foreach (var tr in voxels)
         {
-            var col = tr.gameObject.GetComponent<BoxCollider>();
-            if (col == null) col = tr.gameObject.AddComponent<BoxCollider>();
-            result.Add(col);
+            Vector3 local = invF * (tr.position - centroid);
+            float half = tr.lossyScale.x * 0.5f;
+            lo = Vector3.Min(lo, local - Vector3.one * half);
+            hi = Vector3.Max(hi, local + Vector3.one * half);
         }
+        var frameCol = chunk.AddComponent<BoxCollider>();
+        frameCol.center = (lo + hi) * 0.5f;
+        frameCol.size = hi - lo;
+        result.Add(frameCol);
         return result;
     }
 
@@ -1608,42 +1967,53 @@ public class VoxelHumanGame : MonoBehaviour
         var voxels = new List<Transform>();
         foreach (var tr in body.Voxels)
             if (tr != null) { tr.SetParent(null, true); voxels.Add(tr); }
-        bool hasBarrel = body.HasBarrel;
+        var barrelSet = body.BarrelVoxels;
         float breakSpeed = body.BreakSpeed;
+        Quaternion frame = body.transform.rotation;
         _chunks.Remove(body.gameObject);
         Destroy(body.gameObject);
         Play(_sndCrack, 0.9f, 0.8f);
         Dust(at, new Color(0.75f, 0.70f, 0.62f), 16);
-        if (hasBarrel) StartCoroutine(BarrelBoom(centroid));
         if (voxels.Count <= 140)
         {
+            bool barrelHit = false;
             foreach (var tr in voxels)
             {
+                if (barrelSet != null && barrelSet.Contains(tr)) barrelHit = true;
                 Vector3 v = vel + Vector3.Cross(ang, tr.position - centroid)
                     + Random.insideUnitSphere * 0.4f;
                 MakeDebris(tr, tr.position - at, 0.6f, 0.35f, v);
             }
+            if (barrelHit) StartCoroutine(BarrelBoom(centroid));
             return;
         }
         var rest = new List<Transform>();
         int shattered = 0;
+        bool barrelShattered = false;
         foreach (var tr in voxels)
         {
             if (shattered < 50 && Vector3.Distance(tr.position, at) < 0.28f)
             {
                 shattered++;
+                if (barrelSet != null && barrelSet.Contains(tr)) barrelShattered = true;
                 Vector3 v = vel + Vector3.Cross(ang, tr.position - centroid)
                     + Random.insideUnitSphere * 0.5f;
                 MakeDebris(tr, tr.position - at, 0.6f, 0.35f, v);
             }
             else rest.Add(tr);
         }
+        if (barrelShattered) StartCoroutine(BarrelBoom(centroid));
         foreach (var group in ClusterByAdjacency(rest, 90))
         {
             Vector3 v = vel + new Vector3(Random.Range(-0.3f, 0.3f), 0.2f,
                 Random.Range(-0.3f, 0.3f));
             Vector3 a = ang * 0.75f + Random.insideUnitSphere * 0.3f;
-            MakeChunk(group, v, a, Mathf.Max(2.7f, breakSpeed - 0.75f));
+            var subBarrel = new HashSet<Transform>();
+            if (barrelSet != null)
+                foreach (var tr in group)
+                    if (barrelSet.Contains(tr)) subBarrel.Add(tr);
+            MakeChunk(group, v, a, Mathf.Max(2.7f, breakSpeed - 0.75f),
+                false, subBarrel, frame, true);
         }
     }
 
@@ -1657,13 +2027,20 @@ public class VoxelHumanGame : MonoBehaviour
                 || rb.velocity.sqrMagnitude < 0.05f
                 && rb.angularVelocity.sqrMagnitude < 0.12f)
             {
-                rb.isKinematic = true; // кусок лёг и застыл кучей
+                var body = go.GetComponent<ChunkBody>();
+                if (body) body.Settled = true;
+                Destroy(rb); // кусок лёг, тела в физике больше нет
                 yield break;
             }
             waited += 0.25f;
             yield return new WaitForSeconds(0.25f);
         }
-        if (go && rb) rb.isKinematic = true;
+        if (go && rb)
+        {
+            var body = go.GetComponent<ChunkBody>();
+            if (body) body.Settled = true;
+            Destroy(rb);
+        }
     }
 
     static Vector3Int CellOf(Vector3 p, float cell) => new Vector3Int(
@@ -1679,6 +2056,7 @@ public class VoxelHumanGame : MonoBehaviour
     void Update()
     {
         float dt = Time.deltaTime;
+        UpdateParticles(dt);
         _swingCooldown -= dt;
         _shotCooldown -= dt;
         _kick = Mathf.Max(0f, _kick - dt * 5f);
@@ -1778,6 +2156,8 @@ public class VoxelHumanGame : MonoBehaviour
         GUI.color = Color.white;
     }
 
+    GUIStyle _titleStyle, _smallStyle, _hintStyle;
+
     void OnGUI()
     {
         if (_shotMode) return;
@@ -1791,16 +2171,22 @@ public class VoxelHumanGame : MonoBehaviour
         Rect(cx - 1f, cy - 13f, 2f, 8f, dark); Rect(cx - 0.5f, cy - 12f, 1f, 7f, lite);
         Rect(cx - 1f, cy + 5f, 2f, 8f, dark); Rect(cx - 0.5f, cy + 5f, 1f, 7f, lite);
 
-        var title = new GUIStyle(GUI.skin.label)
+        if (_titleStyle == null)
         {
-            fontSize = 22, fontStyle = FontStyle.Bold,
-            normal = { textColor = Color.white },
-        };
-        var small = new GUIStyle(GUI.skin.label)
-        {
-            fontSize = 14,
-            normal = { textColor = new Color(1f, 1f, 1f, 0.92f) },
-        };
+            _titleStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 22, fontStyle = FontStyle.Bold,
+                normal = { textColor = Color.white },
+            };
+            _smallStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 14,
+                normal = { textColor = new Color(1f, 1f, 1f, 0.92f) },
+            };
+            _hintStyle = new GUIStyle(_smallStyle) { alignment = TextAnchor.MiddleCenter };
+        }
+        var title = _titleStyle;
+        var small = _smallStyle;
         Rect(14f, 12f, 330f, 66f, new Color(0f, 0f, 0f, 0.38f));
         GUI.Label(new UnityEngine.Rect(26f, 18f, 320f, 30f), "VoxelHuman", title);
         GUI.Label(new UnityEngine.Rect(26f, 48f, 320f, 24f),
@@ -1809,7 +2195,7 @@ public class VoxelHumanGame : MonoBehaviour
         string hint = _locked
             ? "1 — молоток   2 — дробовик   ЛКМ — атака   G — взрыв   R — заново   WASD   Space — прыжок   Shift — бег"
             : "Кликни, чтобы захватить мышь и играть";
-        var hintStyle = new GUIStyle(small) { alignment = TextAnchor.MiddleCenter };
+        var hintStyle = _hintStyle;
         float w = Mathf.Min(Screen.width - 40f, 860f);
         Rect((Screen.width - w) / 2f, Screen.height - 52f, w, 36f, new Color(0f, 0f, 0f, 0.38f));
         GUI.Label(new UnityEngine.Rect((Screen.width - w) / 2f, Screen.height - 46f, w, 26f),
