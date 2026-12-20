@@ -19,6 +19,10 @@ using UnityEngine;
 // обломков. Оптимизация: один коллайдер земли вместо сотен, тени легче,
 // обрушение считается только по затронутой структуре, застывшие тела
 // убираются из физики, пыль без rigidbody.
+// v0.9: физика, логика разрушения и графика как в Teardown, свободное
+// разрушение без миссий: свой уровень, машина и реквизит, бомба третьим
+// инструментом (1 кувалда / 2 дробовик / 3 бомба), игрок сталкивается со
+// стенами и ходит по обломкам — путь надо проламывать.
 public class VoxelHumanGame : MonoBehaviour
 {
     static readonly Dictionary<Color, Material> Mats = new Dictionary<Color, Material>();
@@ -46,10 +50,10 @@ public class VoxelHumanGame : MonoBehaviour
     readonly HashSet<Transform> _pendingCollapseRoots = new HashSet<Transform>();
 
     // Игрок
-    Vector3 _playerPos = new Vector3(0f, 0f, 8.6f);
+    Vector3 _playerPos = new Vector3(5.2f, 0f, 11.2f); // старт у машины
     float _velY;
     bool _grounded = true;
-    float _yaw = 180f, _pitch = -2f;
+    float _yaw = 196f, _pitch = -2f;
     bool _locked;
 
     // Оружие: 1 — молоток, 2 — дробовик
@@ -81,7 +85,17 @@ public class VoxelHumanGame : MonoBehaviour
     readonly List<Particle> _particles = new List<Particle>();
 
     bool _shotMode;
+    bool _shotHud;
     AudioClip _sndThud, _sndCrack, _sndBoom, _sndPop, _sndShot;
+    AudioClip _sndBeep;
+
+    string _message = "";
+    float _messageUntil;
+    Vector3 _carPos = new Vector3(7.2f, 0f, 9.6f);
+    int _bombs = 6;
+    int _shells = 14;
+    Transform _bombTool;
+    float _bombThrowT = 1f;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
@@ -129,7 +143,19 @@ public class VoxelHumanGame : MonoBehaviour
     // Кадры для проверки: overview / hit / boom / close / ref.
     IEnumerator Shot(float delay, string path, string mode)
     {
-        if (mode == "ref")
+        if (mode == "bomb")
+        {
+            // Свободное разрушение: HUD инструментов, бомба в руке и в полёте.
+            _shotHud = true;
+            _playerPos = new Vector3(3.4f, 0f, 5.6f);
+            _yaw = 205f; _pitch = 4f;
+            Equip(3);
+            ApplyCamera(0f);
+            yield return new WaitForSeconds(0.7f);
+            ThrowBomb();
+            yield return new WaitForSeconds(0.55f);
+        }
+        else if (mode == "ref")
         {
             // Как на референсе: дыра в жёлтой стене, куча обломков, дробовик.
             foreach (var h in _humans) if (h) h.SetActive(false);
@@ -203,8 +229,9 @@ public class VoxelHumanGame : MonoBehaviour
         else
         if (mode == "overview")
         {
-            _playerPos = new Vector3(6.4f, 2.6f, 9.5f);
-            _yaw = 215f; _pitch = 14f;
+            _playerPos = new Vector3(10.8f, 4.6f, 14.2f);
+            _yaw = 222f; _pitch = 18f;
+            Equip(0);
             ApplyCamera(0f);
             yield return new WaitForSeconds(0.8f);
         }
@@ -308,6 +335,8 @@ public class VoxelHumanGame : MonoBehaviour
         _sndShot = Synth(0.55f, (t, rnd) =>
             (rnd * 2f - 1f) * Mathf.Exp(-t * 16f)
             + Mathf.Sin(t * 2f * Mathf.PI * (95f - t * 90f)) * Mathf.Exp(-t * 11f) * 0.9f);
+        _sndBeep = Synth(0.09f, (t, rnd) =>
+            Mathf.Sin(t * 2f * Mathf.PI * 1560f) * Mathf.Exp(-t * 28f) * 0.5f);
         for (int i = 0; i < 8; i++)
         {
             var src = gameObject.AddComponent<AudioSource>();
@@ -352,14 +381,14 @@ public class VoxelHumanGame : MonoBehaviour
     void BuildWorld()
     {
         RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-        RenderSettings.ambientSkyColor = new Color(0.52f, 0.58f, 0.70f);
-        RenderSettings.ambientEquatorColor = new Color(0.46f, 0.44f, 0.40f);
-        RenderSettings.ambientGroundColor = new Color(0.32f, 0.30f, 0.25f);
+        RenderSettings.ambientSkyColor = new Color(0.46f, 0.52f, 0.66f);
+        RenderSettings.ambientEquatorColor = new Color(0.42f, 0.40f, 0.36f);
+        RenderSettings.ambientGroundColor = new Color(0.28f, 0.26f, 0.21f);
         RenderSettings.fog = true;
         RenderSettings.fogMode = FogMode.Linear;
         RenderSettings.fogColor = new Color(0.74f, 0.82f, 0.92f);
-        RenderSettings.fogStartDistance = 28f;
-        RenderSettings.fogEndDistance = 80f;
+        RenderSettings.fogStartDistance = 22f;
+        RenderSettings.fogEndDistance = 68f;
         QualitySettings.shadowResolution = ShadowResolution.High;
         QualitySettings.shadowDistance = 36f;
         QualitySettings.shadowCascades = 2;
@@ -367,7 +396,7 @@ public class VoxelHumanGame : MonoBehaviour
         {
             var sun = new GameObject("Sun").AddComponent<Light>();
             sun.type = LightType.Directional;
-            sun.intensity = 1.18f;
+            sun.intensity = 1.28f;
             sun.color = new Color(1f, 0.95f, 0.85f);
             sun.shadows = LightShadows.Soft;
             sun.shadowStrength = 0.88f;
@@ -387,6 +416,7 @@ public class VoxelHumanGame : MonoBehaviour
         _cam.tag = "MainCamera";
         _cam.backgroundColor = new Color(0.62f, 0.76f, 0.94f);
         _cam.clearFlags = CameraClearFlags.SolidColor;
+        _cam.fieldOfView = 78f;
         _cam.nearClipPlane = 0.04f;
         _cam.farClipPlane = 160f;
         if (_cam.GetComponent<AudioListener>() == null)
@@ -443,6 +473,10 @@ public class VoxelHumanGame : MonoBehaviour
         BuildLamp(world, new Vector3(6.2f, 0f, 3.4f));
         BuildLamp(world, new Vector3(-6.2f, 0f, 3.4f));
 
+        BuildEscapeCar(world);
+        BuildProps(world);
+        _bombs = 6;
+        _shells = 14;
         AddHitBox(world, new Vector3(-4.2f, 0.9f, -1.5f), new Vector3(2.2f, 1.9f, 0.8f));
         AddHitBox(world, new Vector3(5.15f, 1.0f, -2.4f), new Vector3(3.3f, 2.1f, 0.3f));
         AddHitBox(world, new Vector3(0f, 2.2f, -7.8f), new Vector3(15f, 4.6f, 0.7f));
@@ -458,22 +492,22 @@ public class VoxelHumanGame : MonoBehaviour
     void BuildGround(Transform world)
     {
         var asphalt = new Color(0.23f, 0.23f, 0.25f);
-        var asphalt2 = new Color(0.25f, 0.25f, 0.27f);
+        var asphalt2 = new Color(0.245f, 0.245f, 0.26f);
         var sidewalk = new Color(0.58f, 0.57f, 0.54f);
-        var sidewalk2 = new Color(0.54f, 0.53f, 0.50f);
+        var sidewalk2 = new Color(0.565f, 0.555f, 0.525f);
         var grass = new Color(0.40f, 0.62f, 0.30f);
-        var grass2 = new Color(0.36f, 0.57f, 0.27f);
+        var grass2 = new Color(0.385f, 0.60f, 0.29f);
         var line = new Color(0.92f, 0.90f, 0.82f);
-        for (int x = -14; x < 14; x++)
-        for (int z = -12; z < 14; z++)
+        for (int x = -22; x < 22; x++)
+        for (int z = -16; z < 20; z++)
         {
             Color c;
             if (z >= 5) // дорога спереди, с разметкой
-                c = z == 8 && (x & 1) == 0 ? line : ((x + z) & 1) == 0 ? asphalt : asphalt2;
+                c = z == 8 && (x & 1) == 0 ? line : Shade(asphalt, x * 31 + z * 17);
             else if (z >= 3) // тротуар
-                c = ((x + z) & 1) == 0 ? sidewalk : sidewalk2;
+                c = Shade(sidewalk, x * 31 + z * 17);
             else // газон, где стоят люди
-                c = ((x * 7 + z * 13) & 3) == 0 ? grass2 : grass;
+                c = Shade(grass, x * 31 + z * 17);
             Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world,
                 castShadow: false);
         }
@@ -481,7 +515,7 @@ public class VoxelHumanGame : MonoBehaviour
         var ground = new GameObject("ground");
         ground.transform.SetParent(world, false);
         ground.transform.localPosition = new Vector3(0f, -0.25f, 1f);
-        ground.AddComponent<BoxCollider>().size = new Vector3(28f, 0.5f, 26f);
+        ground.AddComponent<BoxCollider>().size = new Vector3(44f, 0.5f, 36f);
     }
 
     // Оттенок по хэшу: квантуем, чтобы не плодить материалы.
@@ -575,6 +609,154 @@ public class VoxelHumanGame : MonoBehaviour
             new Color(0.92f, 0.90f, 0.86f), world);
     }
 
+
+    // Машина на дороге: воксельный кузов 0,1 м, разрушается как всё.
+    void BuildEscapeCar(Transform world)
+    {
+        var car = SubRoot(world, "EscapeCar");
+        var body = new Color(0.16f, 0.42f, 0.78f);
+        var bodyDark = Color.Lerp(body, Color.black, 0.22f);
+        var glass = new Color(0.35f, 0.52f, 0.68f);
+        var tyre = new Color(0.10f, 0.10f, 0.11f);
+        var hub = new Color(0.75f, 0.76f, 0.78f);
+        const float s = 0.1f;
+        // Кузов: длина по x 4,2 м, ширина 1,8 м, только оболочка
+        for (int x = 0; x < 42; x++)
+        for (int y = 0; y < 8; y++)
+        for (int z = 0; z < 18; z++)
+        {
+            bool shell = x == 0 || x == 41 || y == 0 || y == 7 || z == 0 || z == 17;
+            if (!shell) continue;
+            if (y < 2 && (x < 4 || x > 37)) continue; // колёсные арки
+            Color c = y == 7 ? bodyDark : Shade(body, x * 31 + y * 7 + z);
+            VoxelBlock(car, _carPos + new Vector3(-2.1f + x * s, 0.35f + y * s, -0.9f + z * s), s, c);
+        }
+        // Кабина со стёклами
+        for (int x = 0; x < 22; x++)
+        for (int y = 0; y < 7; y++)
+        for (int z = 0; z < 16; z++)
+        {
+            bool shell = x == 0 || x == 21 || y == 6 || z == 0 || z == 15;
+            if (!shell) continue;
+            Color c = y == 6 ? bodyDark : (z == 0 || z == 15 || x == 0 || x == 21)
+                ? Shade(glass, x * 13 + y) : body;
+            VoxelBlock(car, _carPos + new Vector3(-1.15f + x * s, 1.15f + y * s, -0.8f + z * s), s, c);
+        }
+        // Колёса, фары, бамперы
+        foreach (var wx in new[] { -1.45f, 1.45f })
+        foreach (var wz in new[] { -0.92f, 0.92f })
+        {
+            for (int y = -3; y <= 3; y++)
+            for (int dx = -3; dx <= 3; dx++)
+            {
+                if (dx * dx + y * y > 11) continue;
+                VoxelBlock(car, _carPos + new Vector3(wx + dx * s, 0.34f + y * s, wz), s,
+                    dx == 0 && y == 0 ? hub : tyre);
+            }
+        }
+        foreach (var wz in new[] { -0.6f, 0.6f })
+        {
+            VoxelBlock(car, _carPos + new Vector3(2.16f, 0.78f, wz), 0.16f,
+                new Color(1f, 0.94f, 0.70f));
+            VoxelBlock(car, _carPos + new Vector3(-2.16f, 0.78f, wz), 0.16f,
+                new Color(0.85f, 0.16f, 0.14f));
+        }
+        AddHitBox(world, _carPos + Vector3.up * 0.85f, new Vector3(4.4f, 1.8f, 2.0f));
+    }
+
+    // Реквизит уровня: вывеска, забор, конусы, мусорный контейнер, палеты,
+    // стеллажи внутри склада — детали вокселями 0,1 м как в Teardown.
+    void BuildProps(Transform world)
+    {
+        // Вывеска «СКЛАД» воксельными буквами на фасаде
+        var sign = new Color(0.92f, 0.30f, 0.18f);
+        string[] rows =
+        {
+            "01110 10001 00110 01110 01110",
+            "10001 10010 01010 10001 01010",
+            "10000 11100 01010 11111 01010",
+            "10001 10010 10001 10001 11111",
+            "01110 10001 10001 10001 10001",
+        };
+        for (int y = 0; y < rows.Length; y++)
+        for (int x = 0; x < rows[y].Length; x++)
+            if (rows[y][x] == '1')
+                Cube(new Vector3(1.45f - x * 0.1f, 4.35f - y * 0.1f, -7.42f),
+                    Vector3.one * 0.1f, sign, world, castShadow: false);
+        // Забор по бокам двора с воротами спереди
+        var fence = SubRoot(world, "Fence");
+        var post = new Color(0.45f, 0.46f, 0.48f);
+        var mesh = new Color(0.62f, 0.64f, 0.66f);
+        for (int i = 0; i <= 24; i++)
+        {
+            float z = -7f + i * 0.5f;
+            foreach (float fx in new[] { -9.5f, 9.5f })
+            {
+                if (i % 4 == 0)
+                    for (int y = 0; y < 18; y++)
+                        VoxelBlock(fence, new Vector3(fx, 0.05f + y * 0.1f, z), 0.1f, post);
+                else
+                    for (int y = 1; y < 18; y++)
+                        VoxelBlock(fence, new Vector3(fx, 0.05f + y * 0.1f, z), 0.1f, mesh);
+            }
+        }
+        // Конусы на дороге
+        var cone = new Color(0.95f, 0.45f, 0.12f);
+        foreach (var at in new[]
+            { new Vector3(3.2f, 0f, 6.4f), new Vector3(4.4f, 0f, 7.4f),
+              new Vector3(-2.6f, 0f, 6.8f), new Vector3(9.8f, 0f, 8.2f) })
+        {
+            var root = SubRoot(world, "Cone");
+            for (int y = 0; y < 6; y++)
+            {
+                int r = 3 - y / 2;
+                for (int x = -r; x <= r; x++)
+                for (int z = -r; z <= r; z++)
+                {
+                    if (Mathf.Abs(x) != r && Mathf.Abs(z) != r) continue;
+                    VoxelBlock(root, at + new Vector3(x * 0.07f, 0.04f + y * 0.08f, z * 0.07f),
+                        0.08f, y == 3 ? Color.white : cone);
+                }
+            }
+        }
+        // Мусорный контейнер справа
+        var dump = SubRoot(world, "Dumpster");
+        var green = new Color(0.18f, 0.42f, 0.28f);
+        var greenDark = Color.Lerp(green, Color.black, 0.25f);
+        for (int x = 0; x < 20; x++)
+        for (int y = 0; y < 12; y++)
+        for (int z = 0; z < 11; z++)
+        {
+            bool shell = x == 0 || x == 19 || y == 0 || y == 11 || z == 0 || z == 10;
+            if (!shell) continue;
+            VoxelBlock(dump, new Vector3(7.6f + x * 0.1f, 0.05f + y * 0.1f, -4.6f + z * 0.1f),
+                0.1f, y == 11 ? greenDark : Shade(green, x * 17 + y));
+        }
+        AddHitBox(world, new Vector3(8.55f, 0.6f, -4.05f), new Vector3(2.1f, 1.3f, 1.2f));
+        // Палеты и стеллажи внутри склада (видны через дверь и дыры)
+        var wood = new Color(0.62f, 0.45f, 0.28f);
+        foreach (var at in new[] { new Vector3(-5.6f, 0f, -3.2f), new Vector3(2.8f, 0f, -5.6f) })
+        {
+            var root = SubRoot(world, "Pallet");
+            for (int i = 0; i < 5; i++)
+                for (int x = 0; x < 12; x++)
+                    VoxelBlock(root, at + new Vector3(x * 0.1f, 0.16f, i * 0.24f), 0.1f, wood);
+            VoxelCrate(root, at + new Vector3(0.55f, 0.52f, 0.48f), 0.6f, wood,
+                Color.Lerp(wood, Color.black, 0.25f));
+        }
+        var shelf = SubRoot(world, "Shelves");
+        var steel = new Color(0.35f, 0.42f, 0.55f);
+        for (int lvl = 0; lvl < 3; lvl++)
+        {
+            for (int x = 0; x < 34; x++)
+                VoxelBlock(shelf, new Vector3(2.2f + x * 0.1f, 0.45f + lvl * 0.75f, -9.25f),
+                    0.1f, steel);
+            for (int i = 0; i < 4; i++)
+                VoxelCrate(shelf, new Vector3(2.6f + i * 0.85f, 0.78f + lvl * 0.75f, -9.25f),
+                    0.55f, wood, Color.Lerp(wood, Color.black, 0.25f));
+        }
+    }
+
     // Трава пучками у здания и по газону, как на референсе.
     void BuildGrass(Transform world)
     {
@@ -641,11 +823,11 @@ public class VoxelHumanGame : MonoBehaviour
                     castShadow: false, receiveShadow: false);
         }
         // Далёкие дома-силуэты
-        var far = new Color(0.62f, 0.68f, 0.78f);
+        var far = new Color(0.78f, 0.83f, 0.90f);
         for (int i = 0; i < 9; i++)
         {
             float h = 6f + (i * 37 % 9);
-            Cube(new Vector3(-30f + i * 7.5f, h / 2f, -30f), new Vector3(5.5f, h, 4f), far, world,
+            Cube(new Vector3(-34f + i * 8.5f, h / 2f, -38f), new Vector3(6f, h, 4f), far, world,
                 castShadow: false, receiveShadow: false);
         }
     }
@@ -959,6 +1141,7 @@ public class VoxelHumanGame : MonoBehaviour
     {
         BuildHammer();
         BuildShotgun();
+        BuildBombTool();
         foreach (var r in _cam.GetComponentsInChildren<MeshRenderer>(true))
         {
             r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
@@ -972,6 +1155,7 @@ public class VoxelHumanGame : MonoBehaviour
         _weapon = weapon;
         if (_hammer) _hammer.gameObject.SetActive(weapon == 1);
         if (_shotgun) _shotgun.gameObject.SetActive(weapon == 2);
+        if (_bombTool) _bombTool.gameObject.SetActive(weapon == 3);
     }
 
     void BuildShotgun()
@@ -1035,6 +1219,98 @@ public class VoxelHumanGame : MonoBehaviour
         if (_pump) _pump.localPosition = new Vector3(0f, -0.018f, 0.34f - pump * 0.10f);
     }
 
+
+    // Бомба в руке (инструмент 3): красная шашка с фитилём, ЛКМ — бросить,
+    // взрывается через 2,2 с с писком, как заряды в Teardown.
+    void BuildBombTool()
+    {
+        if (_bombTool) Destroy(_bombTool.gameObject);
+        _bombTool = new GameObject("BombTool").transform;
+        _bombTool.SetParent(_cam.transform, false);
+        var skin = new Color(0.96f, 0.76f, 0.60f);
+        var sleeve = new Color(0.20f, 0.45f, 0.75f);
+        var red = new Color(0.82f, 0.16f, 0.12f);
+        var redDark = Color.Lerp(red, Color.black, 0.3f);
+        for (int i = 0; i < 3; i++)
+        {
+            var stick = Cube(new Vector3((i - 1) * 0.055f, 0.10f, 0.02f),
+                new Vector3(0.05f, 0.30f, 0.05f), i == 1 ? redDark : red, _bombTool);
+            stick.transform.localRotation = Quaternion.Euler(-14f, 0f, (i - 1) * 7f);
+        }
+        Cube(new Vector3(0f, 0.08f, 0.02f), new Vector3(0.19f, 0.07f, 0.09f),
+            new Color(0.15f, 0.15f, 0.17f), _bombTool);
+        Cube(new Vector3(0f, 0.29f, -0.015f), new Vector3(0.035f, 0.10f, 0.035f),
+            new Color(0.92f, 0.85f, 0.55f), _bombTool);
+        Cube(new Vector3(0f, -0.02f, 0f), new Vector3(0.10f, 0.12f, 0.10f), skin, _bombTool);
+        var arm = Cube(new Vector3(0.13f, -0.22f, -0.18f),
+            new Vector3(0.105f, 0.105f, 0.46f), sleeve, _bombTool);
+        arm.transform.localRotation = Quaternion.Euler(24f, -18f, 0f);
+        _bombTool.localPosition = new Vector3(0.34f, -0.42f, 0.70f);
+        _bombTool.localScale = Vector3.one * 0.62f;
+        _bombTool.localRotation = Quaternion.Euler(8f, -12f, 0f);
+    }
+
+    void AnimateBombTool(float dt, bool moving)
+    {
+        if (_bombThrowT < 1f) _bombThrowT = Mathf.Min(1f, _bombThrowT + dt / 0.45f);
+        float t = _bombThrowT;
+        float swing = t < 0.4f ? Mathf.Sin(t / 0.4f * Mathf.PI * 0.5f)
+                    : 1f - (t - 0.4f) / 0.6f;
+        float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.012f
+                    : Mathf.Sin(Time.time * 1.6f) * 0.004f;
+        _bombTool.localPosition = new Vector3(0.34f, -0.42f + bob + swing * 0.10f,
+            0.70f + swing * 0.22f);
+        _bombTool.localRotation = Quaternion.Euler(8f + swing * 55f, -12f, 0f);
+    }
+
+    void ThrowBomb()
+    {
+        if (_bombs <= 0)
+        {
+            _message = "Бомбы закончились";
+            _messageUntil = Time.time + 2.5f;
+            Play(_sndPop, 0.3f, 0.7f);
+            return;
+        }
+        _bombs--;
+        _bombThrowT = 0f;
+        var bomb = new GameObject("Bomb");
+        bomb.transform.position = _cam.transform.TransformPoint(0.25f, -0.2f, 0.8f);
+        var red = new Color(0.82f, 0.16f, 0.12f);
+        for (int i = 0; i < 3; i++)
+            Cube(new Vector3((i - 1) * 0.06f, 0f, 0f), new Vector3(0.055f, 0.32f, 0.055f),
+                red, bomb.transform);
+        Cube(Vector3.zero, new Vector3(0.20f, 0.08f, 0.10f),
+            new Color(0.15f, 0.15f, 0.17f), bomb.transform);
+        var light = Cube(Vector3.up * 0.20f, Vector3.one * 0.05f,
+            new Color(1f, 0.25f, 0.15f), bomb.transform,
+            castShadow: false, receiveShadow: false);
+        bomb.AddComponent<BoxCollider>().size = new Vector3(0.22f, 0.34f, 0.12f);
+        var rb = bomb.AddComponent<Rigidbody>();
+        rb.mass = 0.8f;
+        rb.velocity = _cam.transform.forward * 9f + Vector3.up * 2.2f;
+        rb.angularVelocity = Random.insideUnitSphere * 6f;
+        StartCoroutine(BombFuse(bomb, light));
+    }
+
+    IEnumerator BombFuse(GameObject bomb, GameObject light)
+    {
+        float t = 0f;
+        while (t < 2.2f)
+        {
+            if (bomb == null) yield break;
+            bool on = (t * (t > 1.5f ? 7f : 3f)) % 1f < 0.5f;
+            if (light) light.SetActive(on);
+            if (on) Play(_sndBeep, 0.35f);
+            yield return new WaitForSeconds(0.14f);
+            t += 0.14f;
+        }
+        if (bomb == null) yield break;
+        Vector3 at = bomb.transform.position;
+        Destroy(bomb);
+        ExplodeAt(at, 3.1f, 15f);
+    }
+
     HashSet<Transform> InactiveRoots()
     {
         HashSet<Transform> set = null;
@@ -1092,6 +1368,15 @@ public class VoxelHumanGame : MonoBehaviour
     void FireShotgun()
     {
         if (_shotCooldown > 0f) return;
+        if (_shells <= 0)
+        {
+            _message = "Патроны закончились";
+            _messageUntil = Time.time + 2.5f;
+            Play(_sndPop, 0.3f, 0.7f);
+            _shotCooldown = 0.4f;
+            return;
+        }
+        _shells--;
         _shotCooldown = 0.85f;
         _sinceShot = 0f;
         _recoil = 1f;
@@ -2046,6 +2331,56 @@ public class VoxelHumanGame : MonoBehaviour
     static Vector3Int CellOf(Vector3 p, float cell) => new Vector3Int(
         Mathf.FloorToInt(p.x / cell), Mathf.FloorToInt(p.y / cell), Mathf.FloorToInt(p.z / cell));
 
+
+    // Игрок сталкивается с вокселями как в Teardown: сквозь стены не пройти,
+    // путь к целям надо проламывать. Низкие препятствия перешагиваются.
+    void CollidePlayer()
+    {
+        const float radius = 0.34f;
+        for (int pass = 0; pass < 2; pass++)
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            Vector3 v = tr.position;
+            float half = tr.lossyScale.x * 0.5f;
+            if (v.y + half < _playerPos.y + 0.38f) continue; // перешагнуть
+            if (v.y - half > _playerPos.y + 1.72f) continue; // над головой
+            float dx = _playerPos.x - v.x;
+            float dz = _playerPos.z - v.z;
+            float reach = radius + half * 0.85f;
+            float d2 = dx * dx + dz * dz;
+            if (d2 >= reach * reach || d2 < 0.000001f) continue;
+            float d = Mathf.Sqrt(d2);
+            _playerPos.x = v.x + dx / d * reach;
+            _playerPos.z = v.z + dz / d * reach;
+        }
+    }
+
+    // Высота опоры под ногами: можно стоять на ящиках, машине и кучах.
+    float GroundHeight()
+    {
+        float best = 0f;
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            Vector3 v = tr.position;
+            if (Mathf.Abs(v.x - _playerPos.x) > 0.34f) continue;
+            if (Mathf.Abs(v.z - _playerPos.z) > 0.34f) continue;
+            float top = v.y + tr.lossyScale.x * 0.5f;
+            if (top > best && top <= _playerPos.y + 0.55f) best = top;
+        }
+        foreach (var d in _debris)
+        {
+            if (!d) continue;
+            Vector3 v = d.transform.position;
+            if (Mathf.Abs(v.x - _playerPos.x) > 0.34f) continue;
+            if (Mathf.Abs(v.z - _playerPos.z) > 0.34f) continue;
+            float top = v.y + d.transform.localScale.x * 0.5f;
+            if (top > best && top <= _playerPos.y + 0.55f) best = top;
+        }
+        return best;
+    }
+
     // ---------- Игрок и HUD ----------
     void ApplyCamera(float bob)
     {
@@ -2103,16 +2438,28 @@ public class VoxelHumanGame : MonoBehaviour
             var wish = (right * input.x + fwd * input.z);
             if (wish.sqrMagnitude > 1f) wish.Normalize();
             _playerPos += wish * speed * dt;
-            _playerPos.x = Mathf.Clamp(_playerPos.x, -12.5f, 12.5f);
-            _playerPos.z = Mathf.Clamp(_playerPos.z, -6.4f, 12.5f);
+            _playerPos.x = Mathf.Clamp(_playerPos.x, -13f, 13f);
+            _playerPos.z = Mathf.Clamp(_playerPos.z, -11f, 13f);
+            CollidePlayer();
 
             if (_grounded && Input.GetKeyDown(KeyCode.Space)) { _velY = 4.6f; _grounded = false; }
             _velY -= 12f * dt;
             _playerPos.y += _velY * dt;
-            if (_playerPos.y <= 0f) { _playerPos.y = 0f; _velY = 0f; _grounded = true; }
+            float groundH = GroundHeight();
+            if (_playerPos.y <= groundH)
+            {
+                _playerPos.y = groundH;
+                _velY = 0f;
+                _grounded = true;
+            }
+            else _grounded = false;
 
             if (Input.GetKeyDown(KeyCode.Alpha1)) Equip(1);
             if (Input.GetKeyDown(KeyCode.Alpha2)) Equip(2);
+            if (Input.GetKeyDown(KeyCode.Alpha3)) Equip(3);
+            if (_locked && _weapon == 3 && Input.GetMouseButtonDown(0)
+                && _bombThrowT >= 1f)
+                ThrowBomb();
             if (_locked && _weapon == 1 && Input.GetMouseButton(0)
                 && _swingT >= 1f && _swingCooldown <= 0f)
             {
@@ -2128,6 +2475,8 @@ public class VoxelHumanGame : MonoBehaviour
             if (Input.GetKeyDown(KeyCode.R))
             {
                 _destroyed = 0;
+                _playerPos = new Vector3(5.2f, 0f, 11.2f);
+                _yaw = 196f; _pitch = -2f;
                 BuildWorld();
                 SpawnHumans();
                 Equip(_weapon);
@@ -2139,7 +2488,8 @@ public class VoxelHumanGame : MonoBehaviour
         float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.03f : 0f;
         ApplyCamera(bob);
         if (_weapon == 1) AnimateHammer(dt, moving);
-        else AnimateShotgun(dt, moving);
+        else if (_weapon == 2) AnimateShotgun(dt, moving);
+        else AnimateBombTool(dt, moving);
     }
 
     static Texture2D _whiteTex;
@@ -2156,13 +2506,13 @@ public class VoxelHumanGame : MonoBehaviour
         GUI.color = Color.white;
     }
 
-    GUIStyle _titleStyle, _smallStyle, _hintStyle;
+    GUIStyle _titleStyle, _smallStyle, _hintStyle, _timerStyle, _msgStyle, _toolStyle;
 
+    // HUD как в Teardown: инструменты справа внизу, прицел, счётчик.
     void OnGUI()
     {
-        if (_shotMode) return;
+        if (_shotMode && !_shotHud) return;
         float cx = Screen.width / 2f, cy = Screen.height / 2f;
-        // Прицел: точка и четыре штриха с тёмной обводкой
         var dark = new Color(0f, 0f, 0f, 0.55f);
         var lite = new Color(1f, 1f, 1f, 0.92f);
         Rect(cx - 1.5f, cy - 1.5f, 3f, 3f, lite);
@@ -2175,30 +2525,83 @@ public class VoxelHumanGame : MonoBehaviour
         {
             _titleStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 22, fontStyle = FontStyle.Bold,
+                fontSize = 21, fontStyle = FontStyle.Bold,
                 normal = { textColor = Color.white },
             };
             _smallStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 14,
-                normal = { textColor = new Color(1f, 1f, 1f, 0.92f) },
+                fontSize = 15,
+                normal = { textColor = new Color(1f, 1f, 1f, 0.94f) },
             };
             _hintStyle = new GUIStyle(_smallStyle) { alignment = TextAnchor.MiddleCenter };
+            _timerStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 44, fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = new Color(1f, 0.25f, 0.18f) },
+            };
+            _msgStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 24, fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = Color.white },
+            };
+            _toolStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 14, fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = Color.white },
+            };
         }
-        var title = _titleStyle;
-        var small = _smallStyle;
-        Rect(14f, 12f, 330f, 66f, new Color(0f, 0f, 0f, 0.38f));
-        GUI.Label(new UnityEngine.Rect(26f, 18f, 320f, 30f), "VoxelHuman", title);
-        GUI.Label(new UnityEngine.Rect(26f, 48f, 320f, 24f),
-            "Разрушено вокселей: " + _destroyed + "   Оружие: " + (_weapon == 1 ? "молоток" : "дробовик"), small);
+
+        Rect(14f, 12f, 300f, 62f, new Color(0f, 0f, 0f, 0.42f));
+        GUI.Label(new UnityEngine.Rect(26f, 18f, 280f, 28f),
+            "VoxelHuman", _titleStyle);
+        GUI.Label(new UnityEngine.Rect(26f, 46f, 280f, 22f),
+            "Свободное разрушение", _smallStyle);
+
+        // Сообщение по центру (например, кончились патроны)
+        if (Time.time < _messageUntil && _message.Length > 0)
+        {
+            float w = Mathf.Min(Screen.width - 60f, 920f);
+            Rect((Screen.width - w) / 2f, 92f, w, 44f, new Color(0f, 0f, 0f, 0.42f));
+            GUI.Label(new UnityEngine.Rect((Screen.width - w) / 2f, 99f, w, 32f),
+                _message, _msgStyle);
+        }
+
+        // Инструменты справа внизу, как в Teardown
+        string[] tools = { "1 Кувалда", "2 Дробовик " + _shells, "3 Бомба " + _bombs };
+        for (int i = 0; i < 3; i++)
+        {
+            float x = Screen.width - 14f - (3 - i) * 146f;
+            float y = Screen.height - 58f;
+            bool active = _weapon == i + 1;
+            Rect(x, y, 138f, 44f, active
+                ? new Color(0.95f, 0.72f, 0.15f, 0.88f)
+                : new Color(0f, 0f, 0f, 0.42f));
+            var style = new GUIStyle(_toolStyle)
+            {
+                normal = { textColor = active ? Color.black : Color.white },
+            };
+            GUI.Label(new UnityEngine.Rect(x, y + 10f, 138f, 26f), tools[i], style);
+        }
+        var countStyle = new GUIStyle(_smallStyle)
+            { alignment = TextAnchor.MiddleRight };
+        Rect(Screen.width - 330f, Screen.height - 88f, 316f, 24f,
+            new Color(0f, 0f, 0f, 0.35f));
+        GUI.Label(new UnityEngine.Rect(Screen.width - 338f, Screen.height - 86f, 316f, 22f),
+            "Разрушено вокселей: " + _destroyed, countStyle);
 
         string hint = _locked
-            ? "1 — молоток   2 — дробовик   ЛКМ — атака   G — взрыв   R — заново   WASD   Space — прыжок   Shift — бег"
+            ? "WASD  Space — прыжок  Shift — бег  G — взрыв  R — заново"
             : "Кликни, чтобы захватить мышь и играть";
-        var hintStyle = _hintStyle;
-        float w = Mathf.Min(Screen.width - 40f, 860f);
-        Rect((Screen.width - w) / 2f, Screen.height - 52f, w, 36f, new Color(0f, 0f, 0f, 0.38f));
-        GUI.Label(new UnityEngine.Rect((Screen.width - w) / 2f, Screen.height - 46f, w, 26f),
-            hint, hintStyle);
+        float hw = Mathf.Min(Screen.width - 460f, 620f);
+        if (hw > 200f)
+        {
+            Rect(14f, Screen.height - 52f, hw, 36f, new Color(0f, 0f, 0f, 0.38f));
+            GUI.Label(new UnityEngine.Rect(14f, Screen.height - 46f, hw, 26f),
+                hint, _hintStyle);
+        }
     }
+
 }
