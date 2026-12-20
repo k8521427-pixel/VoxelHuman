@@ -5,15 +5,38 @@ using UnityEngine;
 
 // VoxelHuman — прототип в стиле Teardown: воксельные люди разрушаются на кубики.
 // Вся сцена строится кодом, сцена-пустышка достаточна.
+// v0.3: воксели 0,05 м, FPS-камера с захватом курсора, молоток в руке,
+// удар отламывает понемногу воксели в точке попадания.
 public class VoxelHumanGame : MonoBehaviour
 {
     static readonly Dictionary<Color, Material> Mats = new Dictionary<Color, Material>();
     static Mesh _cube;
+
+    const float Vox = 0.05f;          // размер вокселя, м (как в Teardown — мелко)
+    const float EyeHeight = 1.7f;
+    const float HammerReach = 3.6f;
+    const float ChipRadius = 0.14f;   // молоток отламывает понемногу
+
     readonly List<GameObject> _humans = new List<GameObject>();
+    readonly List<Transform> _voxels = new List<Transform>(); // все разрушаемые воксели
+    GameObject _worldRoot;
     Camera _cam;
-    float _yaw = 180f, _pitch = -6f;
+
+    // Игрок
+    Vector3 _playerPos = new Vector3(0f, 0f, 7.2f);
+    float _velY;
+    bool _grounded = true;
+    float _yaw = 180f, _pitch = -4f;
+    bool _locked;
+    Vector3 _bobPhase;
+
+    // Молоток
+    Transform _hammer;
+    float _swingT = 1f;               // 1 = покой
+    bool _swingHitDone;
+    float _swingCooldown;
+
     bool _shotMode;
-    int _destroyed;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
@@ -25,10 +48,11 @@ public class VoxelHumanGame : MonoBehaviour
     void Start()
     {
         QualitySettings.vSyncCount = 0;
-        Application.targetFrameRate = 60;
+        Application.targetFrameRate = -1; // без лимита FPS
         Application.runInBackground = true;
         BuildWorld();
         SpawnHumans();
+        BuildHammer();
         ParseArgs();
     }
 
@@ -41,17 +65,26 @@ public class VoxelHumanGame : MonoBehaviour
             {
                 _shotMode = true;
                 float delay = float.TryParse(args[i + 1], System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 2f;
+                    System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 1f;
                 StartCoroutine(Shot(delay, args[i + 2]));
             }
         }
     }
 
+    // Кадр для проверки: подходим к центральному человечку, бьём молотком по груди,
+    // снимаем момент с молотком в кадре и отлетающими вокселями.
     IEnumerator Shot(float delay, string path)
     {
+        _playerPos = new Vector3(0.7f, 0f, 3.7f);
+        _yaw = 180f + 13f;
+        _pitch = -11f;
+        ApplyCamera(0f);
         yield return new WaitForSeconds(0.6f);
-        Explode(new Vector3(0f, 1.1f, 0f), 1.5f, 7f); // кадр с разлетающимися вокселями
-        yield return new WaitForSeconds(delay);
+        _swingT = 0f;
+        _swingHitDone = false;
+        yield return new WaitForSeconds(0.14f); // молоток в ударе
+        Chip(new Vector3(0f, 1.22f, 0.14f), ChipRadius + 0.03f);
+        yield return new WaitForSeconds(Mathf.Max(0.05f, delay));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
         ScreenCapture.CaptureScreenshot(path);
         yield return new WaitForSeconds(0.5f);
@@ -72,7 +105,7 @@ public class VoxelHumanGame : MonoBehaviour
         return m;
     }
 
-    static GameObject Cube(Vector3 pos, Vector3 scale, Color color, Transform parent, bool collider = true)
+    static GameObject Cube(Vector3 pos, Vector3 scale, Color color, Transform parent)
     {
         if (_cube == null)
         {
@@ -86,59 +119,100 @@ public class VoxelHumanGame : MonoBehaviour
         go.transform.localScale = scale;
         go.AddComponent<MeshFilter>().sharedMesh = _cube;
         go.AddComponent<MeshRenderer>().sharedMaterial = Mat(color);
-        if (collider) go.AddComponent<BoxCollider>();
+        return go;
+    }
+
+    // Разрушаемый воксель: без коллайдера, пока целый (производительность),
+    // физику получает только когда отломился.
+    GameObject VoxelBlock(Transform parent, Vector3 pos, float size, Color color)
+    {
+        var go = Cube(pos, Vector3.one * size, color, parent);
+        _voxels.Add(go.transform);
         return go;
     }
 
     void BuildWorld()
     {
         RenderSettings.ambientLight = new Color(0.34f, 0.36f, 0.40f);
-        var sun = new GameObject("Sun").AddComponent<Light>();
-        sun.type = LightType.Directional;
-        sun.intensity = 1.0f;
-        sun.shadows = LightShadows.Soft;
-        sun.transform.rotation = Quaternion.Euler(52f, -35f, 0f);
+        if (GameObject.Find("Sun") == null)
+        {
+            var sun = new GameObject("Sun").AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.intensity = 1.0f;
+            sun.shadows = LightShadows.Soft;
+            sun.transform.rotation = Quaternion.Euler(52f, -35f, 0f);
+        }
 
         _cam = Camera.main;
         if (_cam == null) _cam = new GameObject("Camera").AddComponent<Camera>();
         _cam.tag = "MainCamera";
         _cam.backgroundColor = new Color(0.62f, 0.76f, 0.92f);
         _cam.clearFlags = CameraClearFlags.SolidColor;
-        _cam.transform.position = new Vector3(0f, 2.2f, 8.4f);
-        _cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
+        _cam.nearClipPlane = 0.04f;
+        ApplyCamera(0f);
 
-        var world = new GameObject("World").transform;
-        // Земля-плитка в духе Teardown
+        if (_worldRoot) Destroy(_worldRoot);
+        _worldRoot = new GameObject("World");
+        var world = _worldRoot.transform;
+        // Земля-плитка в духе Teardown (не разрушается)
         for (int x = -10; x < 10; x++)
         for (int z = -10; z < 10; z++)
         {
             var c = ((x + z) & 1) == 0 ? new Color(0.30f, 0.36f, 0.28f) : new Color(0.26f, 0.32f, 0.24f);
-            Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world);
+            Cube(new Vector3(x + 0.5f, -0.25f, z + 0.5f), new Vector3(1f, 0.5f, 1f), c, world)
+                .AddComponent<BoxCollider>();
         }
-        // Ящики и стена для разрушения
+        // Ящики из мелких вокселей 0,1 м
         var wood = new Color(0.62f, 0.45f, 0.28f);
+        var woodDark = new Color(0.48f, 0.34f, 0.20f);
         for (int i = 0; i < 3; i++)
-            for (int j = 0; j <= i; j++)
-                VoxelBlock(world, new Vector3(-4.8f + i * 0.62f, 0.31f + j * 0.62f, -1.5f), 0.6f, wood);
+        for (int j = 0; j <= i; j++)
+            VoxelCrate(world, new Vector3(-4.8f + i * 0.62f, 0.3f + j * 0.62f, -1.5f), 0.6f, wood, woodDark);
+        // Кирпичная стена из вокселей 0,1 м
         var brick = new Color(0.62f, 0.30f, 0.24f);
-        for (int x = 0; x < 8; x++)
-        for (int y = 0; y < 5; y++)
-            VoxelBlock(world, new Vector3(3.6f + x * 0.42f, 0.21f + y * 0.42f, -2.4f), 0.4f,
-                Color.Lerp(brick, Color.white, Random.Range(0f, 0.12f)));
+        for (int x = 0; x < 32; x++)
+        for (int y = 0; y < 20; y++)
+        {
+            float shade = Random.Range(0, 4) * 0.02f;
+            VoxelBlock(world, new Vector3(3.6f + x * 0.1f, 0.05f + y * 0.1f, -2.4f),
+                0.096f, Color.Lerp(brick, Color.black, shade));
+        }
+        AddHitBox(world, new Vector3(-4.2f, 0.9f, -1.5f), new Vector3(2.2f, 1.9f, 0.8f));
+        AddHitBox(world, new Vector3(5.15f, 1.0f, -2.4f), new Vector3(3.3f, 2.1f, 0.3f));
     }
 
-    // Разрушаемый блок: при взрыве получает физику
-    static void VoxelBlock(Transform parent, Vector3 pos, float size, Color color)
+    void VoxelCrate(Transform parent, Vector3 center, float size, Color wood, Color frame)
     {
-        var go = Cube(pos, Vector3.one * size, color, parent);
-        go.AddComponent<VoxelMarker>();
+        const float s = 0.1f;
+        int n = Mathf.RoundToInt(size / s);
+        for (int x = 0; x < n; x++)
+        for (int y = 0; y < n; y++)
+        for (int z = 0; z < n; z++)
+        {
+            bool shell = x == 0 || x == n - 1 || y == 0 || y == n - 1 || z == 0 || z == n - 1;
+            if (!shell) continue;
+            bool edge = (x == 0 || x == n - 1 ? 1 : 0) + (y == 0 || y == n - 1 ? 1 : 0)
+                      + (z == 0 || z == n - 1 ? 1 : 0) >= 2;
+            float shade = Random.Range(0, 4) * 0.02f;
+            VoxelBlock(parent, center + new Vector3(
+                    (x - (n - 1) / 2f) * s, (y - (n - 1) / 2f) * s, (z - (n - 1) / 2f) * s),
+                s * 0.96f, Color.Lerp(edge ? frame : wood, Color.black, shade));
+        }
+    }
+
+    // Невидимый коллайдер, чтобы молоток/взрыв находили точку попадания.
+    static void AddHitBox(Transform parent, Vector3 pos, Vector3 size)
+    {
+        var go = new GameObject("hitbox");
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = pos;
+        go.AddComponent<BoxCollider>().size = size;
     }
 
     void SpawnHumans()
     {
         foreach (var h in _humans) if (h) Destroy(h);
         _humans.Clear();
-        // 9 человечков сеткой 3x3, у каждого свои цвета
         var shirts = new[]
         {
             new Color(0.85f, 0.25f, 0.22f), new Color(0.20f, 0.55f, 0.85f),
@@ -171,94 +245,243 @@ public class VoxelHumanGame : MonoBehaviour
                 shirts[n], pants[n], hairs[n]));
     }
 
-    // Человечек ~1.84 м из мелких вокселей 0.08 м
+    // Человечек ~1,8 м из вокселей 0,05 м, с лицом и деталями одежды.
     GameObject BuildHuman(Vector3 at, Color shirt, Color pants, Color hair)
     {
         var root = new GameObject("VoxelHuman");
         root.transform.position = at;
         var skin = new Color(0.96f, 0.76f, 0.60f);
-        const float v = 0.08f;
+        var skinDark = new Color(0.88f, 0.66f, 0.50f);
+        const float v = Vox;
+
         void Box(int x0, int x1, int y0, int y1, int z0, int z1, Color c)
         {
             for (int x = x0; x <= x1; x++)
             for (int y = y0; y <= y1; y++)
             for (int z = z0; z <= z1; z++)
             {
-                // Полностью внутренние воксели не видны — пропускаем ради производительности
                 bool shell = x == x0 || x == x1 || y == y0 || y == y1 || z == z0 || z == z1;
-                if (!shell) continue;
-                // Оттенок квантуем в 4 ступени, чтобы материалы делились и работал инстансинг
-                float shade = Random.Range(0, 4) * 0.02f;
+                if (!shell) continue; // внутренние воксели не видны
+                float shade = Random.Range(0, 4) * 0.02f; // квантование — общие материалы
                 VoxelBlock(root.transform, new Vector3(x * v, y * v + v / 2f, z * v),
                     v * 0.96f, Color.Lerp(c, Color.black, shade));
             }
         }
-        Box(-3, -1, 0, 9, -1, 1, pants);          // левая нога
-        Box(1, 3, 0, 9, -1, 1, pants);            // правая нога
-        Box(-3, -1, 0, 0, 2, 2, Color.black);     // ботинки
-        Box(1, 3, 0, 0, 2, 2, Color.black);
-        Box(-3, 3, 10, 16, -1, 1, shirt);         // торс
-        Box(-5, -4, 10, 16, -1, 0, shirt);        // руки
-        Box(4, 5, 10, 16, -1, 0, shirt);
-        Box(-5, -4, 8, 9, -1, 0, skin);           // кисти
-        Box(4, 5, 8, 9, -1, 0, skin);
-        Box(-2, 2, 17, 21, -2, 2, skin);          // голова
-        Box(-2, 2, 22, 22, -2, 2, hair);          // волосы сверху
-        Box(-2, 2, 19, 21, -2, -2, hair);         // волосы сзади
-        Box(-1, -1, 19, 19, 2, 2, Color.black);   // глаза
-        Box(1, 1, 19, 19, 2, 2, Color.black);
+        void Put(int x, int y, int z, Color c) => Box(x, x, y, y, z, z, c);
+
+        // Ноги и ботинки
+        Box(-5, -2, 0, 15, -2, 1, pants);
+        Box(2, 5, 0, 15, -2, 1, pants);
+        Box(-5, -2, 0, 1, 2, 3, Color.black);
+        Box(2, 5, 0, 1, 2, 3, Color.black);
+        Box(-5, -2, 2, 2, -2, 1, Color.Lerp(pants, Color.white, 0.25f)); // отвороты
+        Box(2, 5, 2, 2, -2, 1, Color.Lerp(pants, Color.white, 0.25f));
+        // Торс: рубашка, ремень, пуговицы, карман
+        Box(-5, 5, 16, 27, -2, 2, shirt);
+        Box(-5, 5, 16, 16, -2, 2, new Color(0.20f, 0.14f, 0.10f));
+        Put(0, 16, 2, new Color(0.85f, 0.70f, 0.25f)); // пряжка
+        for (int y = 18; y <= 26; y += 2) Put(0, y, 2, Color.Lerp(shirt, Color.black, 0.45f));
+        Box(2, 4, 23, 25, 2, 2, Color.Lerp(shirt, Color.black, 0.18f)); // карман
+        Box(-5, 5, 27, 27, -2, 2, Color.Lerp(shirt, Color.black, 0.15f)); // воротник
+        // Руки: рукава + кожа + кисти
+        Box(-8, -7, 21, 27, -1, 1, shirt);
+        Box(7, 8, 21, 27, -1, 1, shirt);
+        Box(-8, -7, 15, 20, -1, 1, skin);
+        Box(7, 8, 15, 20, -1, 1, skin);
+        Box(-8, -7, 13, 14, -1, 1, skinDark);
+        Box(7, 8, 13, 14, -1, 1, skinDark);
+        // Шея и голова
+        Box(-1, 1, 28, 28, -1, 1, skin);
+        Box(-3, 3, 29, 35, -3, 3, skin);
+        Box(-3, 3, 34, 35, -3, 3, hair);          // волосы сверху
+        Box(-3, 3, 30, 35, -3, -3, hair);         // волосы сзади
+        Box(-3, -3, 32, 35, -2, 2, hair);         // виски
+        Box(3, 3, 32, 35, -2, 2, hair);
+        Put(-4, 31, 0, skin); Put(4, 31, 0, skin); // уши
+        // Лицо (спереди +z)
+        Put(-2, 33, 3, hair); Put(-1, 33, 3, hair);   // брови
+        Put(1, 33, 3, hair); Put(2, 33, 3, hair);
+        Put(-2, 32, 3, Color.black); Put(2, 32, 3, Color.black); // глаза
+        Put(0, 31, 4, skinDark);                       // нос
+        Box(-1, 1, 30, 30, 3, 3, new Color(0.55f, 0.25f, 0.22f)); // рот
+        Put(-3, 31, 3, new Color(0.95f, 0.62f, 0.55f)); // румянец
+        Put(3, 31, 3, new Color(0.95f, 0.62f, 0.55f));
+
+        AddHitBox(root.transform, new Vector3(0f, 0.9f, 0f), new Vector3(0.9f, 1.85f, 0.45f));
         return root;
+    }
+
+    // Рука с молотком внизу справа экрана (viewmodel, ребёнок камеры).
+    void BuildHammer()
+    {
+        if (_hammer) Destroy(_hammer.gameObject);
+        _hammer = new GameObject("Hammer").transform;
+        _hammer.SetParent(_cam.transform, false);
+        var skin = new Color(0.96f, 0.76f, 0.60f);
+        var sleeve = new Color(0.20f, 0.45f, 0.75f);
+        var wood = new Color(0.55f, 0.38f, 0.22f);
+        var steel = new Color(0.55f, 0.58f, 0.62f);
+        var steelDark = new Color(0.38f, 0.40f, 0.44f);
+
+        // Предплечье с рукавом из нижнего правого угла
+        var arm = Cube(new Vector3(0.10f, -0.16f, -0.10f), new Vector3(0.11f, 0.11f, 0.42f), sleeve, _hammer);
+        arm.transform.localRotation = Quaternion.Euler(18f, -14f, 0f);
+        var hand = Cube(new Vector3(0f, 0f, 0.02f), new Vector3(0.10f, 0.10f, 0.12f), skin, _hammer);
+        hand.transform.localRotation = Quaternion.Euler(0f, 0f, 12f);
+        // Рукоятка
+        var handle = Cube(new Vector3(0f, 0.14f, 0.03f), new Vector3(0.045f, 0.38f, 0.045f), wood, _hammer);
+        handle.transform.localRotation = Quaternion.Euler(-8f, 0f, 4f);
+        // Головка молотка: боёк + носок
+        var head = Cube(new Vector3(0.01f, 0.34f, 0.06f), new Vector3(0.065f, 0.085f, 0.16f), steel, _hammer);
+        head.transform.localRotation = Quaternion.Euler(-8f, 0f, 4f);
+        var face = Cube(new Vector3(0.01f, 0.34f, 0.17f), new Vector3(0.085f, 0.10f, 0.03f), steelDark, _hammer);
+        face.transform.localRotation = Quaternion.Euler(-8f, 0f, 4f);
+        var claw = Cube(new Vector3(0.01f, 0.36f, -0.06f), new Vector3(0.05f, 0.05f, 0.09f), steelDark, _hammer);
+        claw.transform.localRotation = Quaternion.Euler(24f, 0f, 4f);
+
+        _hammer.localPosition = new Vector3(0.40f, -0.42f, 0.78f);
+        _hammer.localScale = Vector3.one * 0.82f;
+        _hammer.localRotation = Quaternion.Euler(6f, -10f, 0f);
+    }
+
+    void AnimateHammer(float dt, bool moving)
+    {
+        if (_swingT < 1f) _swingT = Mathf.Min(1f, _swingT + dt / 0.30f);
+        // Удар в середине анимации
+        if (!_swingHitDone && _swingT >= 0.45f)
+        {
+            _swingHitDone = true;
+            if (!_shotMode && Physics.Raycast(_cam.transform.position, _cam.transform.forward,
+                    out var hit, HammerReach))
+                Chip(hit.point, ChipRadius);
+        }
+        float t = _swingT;
+        // Замах назад-вверх, затем резкий удар вперёд-вниз и возврат
+        float swing = t < 0.35f ? -Mathf.Sin(t / 0.35f * Mathf.PI * 0.5f) * 0.55f
+                    : t < 0.55f ? Mathf.Lerp(-0.55f, 1f, (t - 0.35f) / 0.20f)
+                    : Mathf.Lerp(1f, 0f, (t - 0.55f) / 0.45f);
+        float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.012f : Mathf.Sin(Time.time * 1.6f) * 0.004f;
+        _hammer.localPosition = new Vector3(0.40f, -0.42f + bob - swing * 0.05f, 0.78f + swing * 0.16f);
+        _hammer.localRotation = Quaternion.Euler(6f + swing * 62f, -10f - swing * 8f, swing * 10f);
+    }
+
+    // Отломить воксели в небольшом радиусе: они получают физику и падают.
+    public void Chip(Vector3 point, float radius)
+    {
+        Detach(point, radius, 0.7f);
     }
 
     public void Explode(Vector3 center, float radius, float force)
     {
-        foreach (var col in Physics.OverlapSphere(center, radius))
+        Detach(center, radius, force);
+    }
+
+    void Detach(Vector3 center, float radius, float force)
+    {
+        float r2 = radius * radius;
+        for (int i = _voxels.Count - 1; i >= 0; i--)
         {
-            if (col.GetComponent<VoxelMarker>() == null) continue;
-            var go = col.gameObject;
-            var rb = go.GetComponent<Rigidbody>() ?? go.AddComponent<Rigidbody>();
+            var tr = _voxels[i];
+            if (tr == null) { _voxels.RemoveAt(i); continue; }
+            Vector3 p = tr.position;
+            Vector3 dir = p - center;
+            if (dir.sqrMagnitude > r2) continue;
+            _voxels.RemoveAt(i);
+            var go = tr.gameObject;
+            go.transform.SetParent(null, true);
+            go.AddComponent<BoxCollider>();
+            var rb = go.AddComponent<Rigidbody>();
             rb.mass = 0.4f;
-            var dir = (go.transform.position - center);
             float falloff = 1f - Mathf.Clamp01(dir.magnitude / radius);
-            rb.AddForce((dir.normalized + Vector3.up * 0.55f) * force * (0.35f + falloff),
+            rb.AddForce((dir.normalized + Vector3.up * 0.45f) * force * (0.3f + falloff),
                 ForceMode.Impulse);
-            rb.AddTorque(Random.insideUnitSphere * 6f, ForceMode.Impulse);
-            _destroyed++;
-            Destroy(go, Random.Range(6f, 10f));
+            rb.AddTorque(Random.insideUnitSphere * 5f, ForceMode.Impulse);
+            Destroy(go, Random.Range(7f, 11f));
         }
+    }
+
+    void ApplyCamera(float bob)
+    {
+        _cam.transform.position = _playerPos + Vector3.up * (EyeHeight + bob);
+        _cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
     }
 
     void Update()
     {
-        if (_shotMode) return;
-        // Камера: ПКМ — обзор, WASD/QE — движение
-        if (Input.GetMouseButton(1))
-        {
-            _yaw += Input.GetAxis("Mouse X") * 3f;
-            _pitch = Mathf.Clamp(_pitch - Input.GetAxis("Mouse Y") * 3f, -80f, 80f);
-        }
-        _cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
-        var move = new Vector3(Input.GetAxisRaw("Horizontal"), 0f, Input.GetAxisRaw("Vertical"));
-        float speed = Input.GetKey(KeyCode.LeftShift) ? 10f : 5f;
-        _cam.transform.position += _cam.transform.TransformDirection(move) * speed * Time.deltaTime;
-        if (Input.GetKey(KeyCode.E)) _cam.transform.position += Vector3.up * speed * Time.deltaTime;
-        if (Input.GetKey(KeyCode.Q)) _cam.transform.position -= Vector3.up * speed * Time.deltaTime;
+        float dt = Time.deltaTime;
+        _swingCooldown -= dt;
 
-        if (Input.GetMouseButtonDown(0) && Physics.Raycast(_cam.transform.position,
-                _cam.transform.forward, out var hit, 60f))
-            Explode(hit.point, 1.4f, 9f);
-        if (Input.GetKeyDown(KeyCode.G) && Physics.Raycast(_cam.transform.position,
-                _cam.transform.forward, out var hit2, 60f))
-            Explode(hit2.point, 3.2f, 16f);
-        if (Input.GetKeyDown(KeyCode.R)) SpawnHumans();
+        if (!_shotMode)
+        {
+            // Захват курсора как в Teardown: клик — захватить, Esc — отпустить
+            if (!_locked && Input.GetMouseButtonDown(0))
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+                _locked = true;
+            }
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+                _locked = false;
+            }
+            if (_locked)
+            {
+                _yaw += Input.GetAxis("Mouse X") * 2.2f;
+                _pitch = Mathf.Clamp(_pitch - Input.GetAxis("Mouse Y") * 2.2f, -85f, 85f);
+            }
+
+            // Движение от первого лица: WASD + прыжок, Shift — бег
+            var input = new Vector3(Input.GetAxisRaw("Horizontal"), 0f, Input.GetAxisRaw("Vertical"));
+            float speed = Input.GetKey(KeyCode.LeftShift) ? 7.5f : 4.2f;
+            var fwd = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
+            var right = Quaternion.Euler(0f, _yaw, 0f) * Vector3.right;
+            var wish = (right * input.x + fwd * input.z);
+            if (wish.sqrMagnitude > 1f) wish.Normalize();
+            _playerPos += wish * speed * dt;
+            _playerPos.x = Mathf.Clamp(_playerPos.x, -9.5f, 9.5f);
+            _playerPos.z = Mathf.Clamp(_playerPos.z, -9.5f, 9.5f);
+
+            if (_grounded && Input.GetKeyDown(KeyCode.Space)) { _velY = 4.6f; _grounded = false; }
+            _velY -= 12f * dt;
+            _playerPos.y += _velY * dt;
+            if (_playerPos.y <= 0f) { _playerPos.y = 0f; _velY = 0f; _grounded = true; }
+
+            // Молоток: держать ЛКМ — бить повторно
+            if (_locked && Input.GetMouseButton(0) && _swingT >= 1f && _swingCooldown <= 0f)
+            {
+                _swingT = 0f;
+                _swingHitDone = false;
+                _swingCooldown = 0.34f;
+            }
+            if (Input.GetKeyDown(KeyCode.G) && Physics.Raycast(_cam.transform.position,
+                    _cam.transform.forward, out var hit2, 60f))
+                Explode(hit2.point, 2.6f, 13f);
+            if (Input.GetKeyDown(KeyCode.R))
+            {
+                _voxels.RemoveAll(t => t == null);
+                BuildWorld();
+                SpawnHumans();
+                BuildHammer();
+            }
+            _bobPhase += wish * dt;
+        }
+
+        bool moving = !_shotMode && _grounded &&
+            (Mathf.Abs(Input.GetAxisRaw("Horizontal")) + Mathf.Abs(Input.GetAxisRaw("Vertical")) > 0f);
+        float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.03f : 0f;
+        ApplyCamera(bob);
+        AnimateHammer(dt, moving);
     }
 
     void OnGUI()
     {
         if (_shotMode) return;
-        GUI.Label(new Rect(12, 10, 900, 60),
-            "VoxelHuman — ЛКМ: удар, G: взрыв, R: новые люди, ПКМ+мышь: обзор, WASD/QE: движение, Shift: быстро");
+        // Прицел
+        GUI.Label(new Rect(Screen.width / 2f - 4f, Screen.height / 2f - 11f, 20f, 20f), "+");
+        GUI.Label(new Rect(12, 10, 1000, 60), _locked
+            ? "VoxelHuman — ЛКМ: молоток (отламывает понемногу), G: взрыв, R: заново, WASD: движение, Space: прыжок, Shift: бег, Esc: курсор"
+            : "VoxelHuman — кликни, чтобы захватить мышь и играть");
     }
 }
-
-public class VoxelMarker : MonoBehaviour { }
