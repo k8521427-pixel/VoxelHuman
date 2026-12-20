@@ -8,6 +8,9 @@ using UnityEngine;
 // v0.5: поиграл сам и улучшил слабое — окружение (улица, здание, деревья,
 // бочки), обрушение частей без опоры, покачивание людей, пыль и звуки ударов,
 // вспышка и дым взрыва, HUD с прицелом и счётчиком разрушенных вокселей.
+// v0.6: разрушения как на референсе пользователя — толстые стены здания с
+// оранжевой кирпичной «начинкой», рваные края дыры, куча обломков на земле
+// (не исчезают быстро), дробовик в руку (1 — молоток, 2 — дробовик), трава.
 public class VoxelHumanGame : MonoBehaviour
 {
     static readonly Dictionary<Color, Material> Mats = new Dictionary<Color, Material>();
@@ -37,14 +40,22 @@ public class VoxelHumanGame : MonoBehaviour
     float _yaw = 180f, _pitch = -2f;
     bool _locked;
 
-    // Молоток
+    // Оружие: 1 — молоток, 2 — дробовик
     Transform _hammer;
     float _swingT = 1f;               // 1 = покой
     bool _swingHitDone;
     float _swingCooldown;
+    Transform _shotgun;
+    Transform _pump;
+    int _weapon = 1;
+    float _shotCooldown;
+    float _recoil;                    // отдача дробовика 0..1
+
+    // Обломки лежат кучей и не исчезают быстро; старые убираем по лимиту.
+    readonly Queue<GameObject> _debris = new Queue<GameObject>();
 
     bool _shotMode;
-    AudioClip _sndThud, _sndCrack, _sndBoom, _sndPop;
+    AudioClip _sndThud, _sndCrack, _sndBoom, _sndPop, _sndShot;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
@@ -61,7 +72,7 @@ public class VoxelHumanGame : MonoBehaviour
         MakeSounds();
         BuildWorld();
         SpawnHumans();
-        BuildHammer();
+        BuildWeapons();
         ParseArgs();
     }
 
@@ -81,9 +92,26 @@ public class VoxelHumanGame : MonoBehaviour
         }
     }
 
-    // Кадры для проверки: overview / hit / boom / close.
+    // Кадры для проверки: overview / hit / boom / close / ref.
     IEnumerator Shot(float delay, string path, string mode)
     {
+        if (mode == "ref")
+        {
+            // Как на референсе: дыра в жёлтой стене, куча обломков, дробовик.
+            foreach (var h in _humans) if (h) h.SetActive(false);
+            _playerPos = new Vector3(0.6f, 0f, -1.7f);
+            _yaw = 176f; _pitch = 1f;
+            Equip(2);
+            ApplyCamera(0f);
+            yield return new WaitForSeconds(0.7f);
+            FireShotgun();
+            yield return new WaitForSeconds(0.3f);
+            ExplodeAt(new Vector3(1.0f, 1.55f, -7.9f), 1.6f, 4.2f);
+            _recoil = 0.65f;
+            yield return new WaitForSeconds(1.5f);
+            _recoil = 0.25f;
+        }
+        else
         if (mode == "overview")
         {
             _playerPos = new Vector3(6.4f, 2.6f, 9.5f);
@@ -182,6 +210,9 @@ public class VoxelHumanGame : MonoBehaviour
             + (rnd * 2f - 1f) * Mathf.Exp(-t * 7f) * 0.7f);
         _sndPop = Synth(0.08f, (t, rnd) =>
             Mathf.Sin(t * 2f * Mathf.PI * (300f + t * 900f)) * Mathf.Exp(-t * 55f) * 0.5f);
+        _sndShot = Synth(0.55f, (t, rnd) =>
+            (rnd * 2f - 1f) * Mathf.Exp(-t * 16f)
+            + Mathf.Sin(t * 2f * Mathf.PI * (95f - t * 90f)) * Mathf.Exp(-t * 11f) * 0.9f);
         for (int i = 0; i < 8; i++)
         {
             var src = gameObject.AddComponent<AudioSource>();
@@ -226,8 +257,8 @@ public class VoxelHumanGame : MonoBehaviour
     void BuildWorld()
     {
         RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-        RenderSettings.ambientSkyColor = new Color(0.45f, 0.52f, 0.65f);
-        RenderSettings.ambientEquatorColor = new Color(0.38f, 0.37f, 0.34f);
+        RenderSettings.ambientSkyColor = new Color(0.52f, 0.58f, 0.70f);
+        RenderSettings.ambientEquatorColor = new Color(0.46f, 0.44f, 0.40f);
         RenderSettings.ambientGroundColor = new Color(0.32f, 0.30f, 0.25f);
         RenderSettings.fog = true;
         RenderSettings.fogMode = FogMode.Linear;
@@ -277,6 +308,7 @@ public class VoxelHumanGame : MonoBehaviour
 
         BuildGround(world);
         BuildBuilding(world);
+        BuildGrass(world);
         BuildTrees(world);
         BuildClouds(world);
 
@@ -306,7 +338,7 @@ public class VoxelHumanGame : MonoBehaviour
 
         AddHitBox(world, new Vector3(-4.2f, 0.9f, -1.5f), new Vector3(2.2f, 1.9f, 0.8f));
         AddHitBox(world, new Vector3(5.15f, 1.0f, -2.4f), new Vector3(3.3f, 2.1f, 0.3f));
-        AddHitBox(world, new Vector3(0f, 2.2f, -7.6f), new Vector3(15f, 4.6f, 0.6f));
+        AddHitBox(world, new Vector3(0f, 2.2f, -7.8f), new Vector3(15f, 4.6f, 0.7f));
     }
 
     void BuildGround(Transform world)
@@ -315,8 +347,8 @@ public class VoxelHumanGame : MonoBehaviour
         var asphalt2 = new Color(0.25f, 0.25f, 0.27f);
         var sidewalk = new Color(0.58f, 0.57f, 0.54f);
         var sidewalk2 = new Color(0.54f, 0.53f, 0.50f);
-        var grass = new Color(0.32f, 0.52f, 0.26f);
-        var grass2 = new Color(0.29f, 0.48f, 0.24f);
+        var grass = new Color(0.40f, 0.62f, 0.30f);
+        var grass2 = new Color(0.36f, 0.57f, 0.27f);
         var line = new Color(0.92f, 0.90f, 0.82f);
         for (int x = -14; x < 14; x++)
         for (int z = -12; z < 14; z++)
@@ -333,45 +365,117 @@ public class VoxelHumanGame : MonoBehaviour
         }
     }
 
-    // Фасад здания сзади: воксели 0,2 м, окна, дверь, вывеска, крыша.
+    // Оттенок по хэшу: квантуем, чтобы не плодить материалы.
+    static Color Shade(Color c, int seed)
+    {
+        int h = (seed * 73856093) ^ (seed >> 3) * 19349663;
+        float f = new[] { 0.94f, 0.97f, 1f, 1.04f }[(h & 0x7fffffff) % 4];
+        return new Color(Mathf.Clamp01(c.r * f), Mathf.Clamp01(c.g * f),
+            Mathf.Clamp01(c.b * f), c.a);
+    }
+
+    // Здание сзади, как на референсе: жёлтые стены, серый цоколь, окна с
+    // коричневыми рамами, красная дверь справа. Стены ТОЛСТЫЕ, три слоя
+    // вокселей 0,2 м: снаружи штукатурка, внутри оранжевый кирпич, изнутри
+    // светлая стена — дыра от взрыва показывает «начинку» с рваными краями.
     void BuildBuilding(Transform world)
     {
-        var wall = new Color(0.82f, 0.72f, 0.58f);
-        var wallDark = Color.Lerp(wall, Color.black, 0.08f);
-        var glass = new Color(0.35f, 0.55f, 0.72f);
-        var glassDark = new Color(0.22f, 0.38f, 0.55f);
-        var frame = new Color(0.92f, 0.90f, 0.86f);
+        var wall = new Color(1.0f, 0.90f, 0.58f);
+        var baseGrey = new Color(0.72f, 0.72f, 0.70f);
+        var glass = new Color(0.42f, 0.58f, 0.72f);
+        var glassDark = new Color(0.28f, 0.42f, 0.58f);
+        var frame = new Color(0.42f, 0.24f, 0.14f);
+        var door = new Color(0.80f, 0.14f, 0.16f);
+        var brick = new Color(0.85f, 0.46f, 0.20f);
+        var brickDark = new Color(0.66f, 0.33f, 0.16f);
+        var mortar = new Color(0.86f, 0.66f, 0.46f);
+        var inner = new Color(0.76f, 0.78f, 0.70f);
+        var dark = new Color(0.15f, 0.14f, 0.13f);
         var roof = new Color(0.45f, 0.28f, 0.22f);
         const float s = 0.2f;
+        // Окна: x, y, ширина, высота в вокселях
+        var windows = new[]
+        {
+            new Vector4(4, 15, 10, 8), new Vector4(52, 15, 10, 8),
+            new Vector4(9, 8, 6, 6), new Vector4(22, 16, 8, 7),
+            new Vector4(36, 16, 8, 7),
+        };
         for (int x = 0; x < 72; x++)
         for (int y = 0; y < 24; y++)
         {
             float wx = -7.2f + x * s;
             float wy = 0.1f + y * s;
-            Color c = (x + y) % 7 == 0 ? wallDark : wall;
-            // Окна: сетка 3 ряда
-            int col = x / 12, row = y / 8;
-            int lx = x % 12, ly = y % 8;
-            bool window = row < 3 && lx >= 3 && lx <= 8 && ly >= 3 && ly <= 6 && y > 5;
-            if (window)
-                c = lx == 3 || lx == 8 || ly == 3 || ly == 6 ? frame
-                    : (lx + ly) % 3 == 0 ? glassDark : glass;
-            // Дверь и витрины первого этажа
-            if (y < 11 && x >= 33 && x <= 38) c = new Color(0.30f, 0.20f, 0.14f);
-            else if (y >= 2 && y < 9 && ((x >= 8 && x <= 26) || (x >= 45 && x <= 63)))
-                c = x % 6 == 0 ? frame : glassDark;
-            VoxelBlock(world, new Vector3(wx, wy, -7.6f), s, c);
+            int seed = x * 131 + y * 17;
+            bool isDoor = y < 11 && x >= 18 && x <= 23;
+            bool doorFrame = y < 12 && (x == 17 || x == 24) || y == 11 && x >= 18 && x <= 23;
+            bool isWindow = false, windowFrame = false;
+            foreach (var w in windows)
+            {
+                int lx = x - (int)w.x, ly = y - (int)w.y;
+                if (lx < 0 || ly < 0 || lx >= (int)w.z || ly >= (int)w.w) continue;
+                isWindow = true;
+                windowFrame = lx == 0 || ly == 0 || lx == (int)w.z - 1 || ly == (int)w.w - 1
+                    || lx == (int)w.z / 2 || ly == (int)w.w / 2;
+            }
+            // Наружный слой
+            Color outer = y < 5 ? Shade(baseGrey, seed) : Shade(wall, seed);
+            if (isWindow) outer = windowFrame ? frame : Shade((x + y) % 3 == 0 ? glassDark : glass, seed);
+            if (isDoor) outer = Shade(door, seed);
+            if (doorFrame) outer = frame;
+            VoxelBlock(world, new Vector3(wx, wy, -7.6f), s, outer);
+            // Кирпичная «начинка»
+            Color core = y % 3 == 2 ? Shade(mortar, seed)
+                : Shade((x + y) % 4 == 0 ? brickDark : brick, seed);
+            if (isWindow || isDoor) core = dark;
+            VoxelBlock(world, new Vector3(wx, wy, -7.8f), s, core);
+            VoxelBlock(world, new Vector3(wx, wy, -8.0f), s,
+                isWindow || isDoor ? dark : Shade(core, seed + 7));
+            // Внутренний слой
+            Color inside = isWindow || isDoor ? dark : Shade(inner, seed);
+            VoxelBlock(world, new Vector3(wx, wy, -8.2f), s, inside);
         }
+        // Комната за стеной: задняя стена, пол и мебель видны сквозь дыру
+        Cube(new Vector3(0f, 2.4f, -9.7f), new Vector3(15f, 4.8f, 0.2f),
+            new Color(0.70f, 0.66f, 0.56f), world);
+        Cube(new Vector3(0f, -0.06f, -8.95f), new Vector3(15f, 0.12f, 1.7f),
+            new Color(0.55f, 0.42f, 0.30f), world);
+        Cube(new Vector3(-1.6f, 0.45f, -8.9f), new Vector3(1.6f, 0.9f, 0.7f),
+            new Color(0.48f, 0.34f, 0.22f), world);
+        Cube(new Vector3(0.6f, 0.3f, -9.1f), new Vector3(0.7f, 0.6f, 0.7f),
+            new Color(0.62f, 0.45f, 0.28f), world);
+        var roomLight = new GameObject("RoomLight").AddComponent<Light>();
+        roomLight.type = LightType.Point;
+        roomLight.color = new Color(1f, 0.82f, 0.60f);
+        roomLight.intensity = 0.40f;
+        roomLight.range = 5.5f;
+        roomLight.transform.position = new Vector3(1.0f, 3.1f, -8.7f);
         // Крыша и карниз (не разрушаются, чтобы фасад не падал целиком от чиха)
-        Cube(new Vector3(0f, 4.95f, -7.9f), new Vector3(15f, 0.3f, 1.6f), roof, world);
-        Cube(new Vector3(0f, 4.72f, -7.45f), new Vector3(15f, 0.16f, 0.5f), frame, world);
-        // Вывеска над витринами
-        Cube(new Vector3(0f, 2.35f, -7.42f), new Vector3(6.4f, 0.55f, 0.14f),
-            new Color(0.85f, 0.30f, 0.22f), world);
-        // Навес над дверью
-        var awning = Cube(new Vector3(0f, 2.28f, -7.0f), new Vector3(1.8f, 0.08f, 1.1f),
-            new Color(0.20f, 0.55f, 0.45f), world);
-        awning.transform.localRotation = Quaternion.Euler(-14f, 0f, 0f);
+        Cube(new Vector3(0f, 4.95f, -8.1f), new Vector3(15f, 0.3f, 2.2f), roof, world);
+        Cube(new Vector3(0f, 4.72f, -7.45f), new Vector3(15f, 0.16f, 0.5f),
+            new Color(0.92f, 0.90f, 0.86f), world);
+    }
+
+    // Трава пучками у здания и по газону, как на референсе.
+    void BuildGrass(Transform world)
+    {
+        var greens = new[]
+        {
+            new Color(0.38f, 0.62f, 0.24f), new Color(0.46f, 0.70f, 0.28f),
+            new Color(0.32f, 0.55f, 0.22f), new Color(0.55f, 0.74f, 0.32f),
+        };
+        var rng = new System.Random(2026);
+        for (int i = 0; i < 950; i++)
+        {
+            float x, z;
+            if (i < 600) { x = -7.4f + (float)rng.NextDouble() * 14.8f; z = -7.35f + (float)rng.NextDouble() * 1.1f; }
+            else { x = -8f + (float)rng.NextDouble() * 16f; z = -6.2f + (float)rng.NextDouble() * 8.6f; }
+            float h = 0.11f + (float)rng.NextDouble() * 0.20f;
+            var blade = Cube(new Vector3(x, h / 2f, z),
+                new Vector3(0.055f, h, 0.055f), greens[rng.Next(greens.Length)], world);
+            blade.transform.localRotation = Quaternion.Euler(
+                (float)(rng.NextDouble() * 24 - 12), rng.Next(360),
+                (float)(rng.NextDouble() * 24 - 12));
+        }
     }
 
     void BuildTrees(Transform world)
@@ -721,6 +825,134 @@ public class VoxelHumanGame : MonoBehaviour
         _hammer.localRotation = Quaternion.Euler(6f + swing * 64f, -10f - swing * 8f, swing * 10f);
     }
 
+    // ---------- Дробовик ----------
+    void BuildWeapons()
+    {
+        BuildHammer();
+        BuildShotgun();
+        Equip(_weapon);
+    }
+
+    void Equip(int weapon)
+    {
+        _weapon = weapon;
+        if (_hammer) _hammer.gameObject.SetActive(weapon == 1);
+        if (_shotgun) _shotgun.gameObject.SetActive(weapon == 2);
+    }
+
+    void BuildShotgun()
+    {
+        if (_shotgun) Destroy(_shotgun.gameObject);
+        _shotgun = new GameObject("Shotgun").transform;
+        _shotgun.SetParent(_cam.transform, false);
+        var skin = new Color(0.96f, 0.76f, 0.60f);
+        var sleeve = new Color(0.20f, 0.45f, 0.75f);
+        var wood = new Color(0.50f, 0.32f, 0.18f);
+        var woodDark = Color.Lerp(wood, Color.black, 0.3f);
+        var steel = new Color(0.10f, 0.11f, 0.13f);
+        var steelLight = new Color(0.22f, 0.24f, 0.28f);
+
+        // Приклад и цевьё
+        var stock = Cube(new Vector3(0f, -0.075f, -0.30f), new Vector3(0.055f, 0.14f, 0.36f), wood, _shotgun);
+        stock.transform.localRotation = Quaternion.Euler(14f, 0f, 0f);
+        Cube(new Vector3(0f, -0.045f, -0.13f), new Vector3(0.05f, 0.10f, 0.10f), woodDark, _shotgun);
+        // Ствольная коробка, ствол, магазинная трубка
+        Cube(new Vector3(0f, 0f, 0.04f), new Vector3(0.062f, 0.095f, 0.32f), steel, _shotgun);
+        Cube(new Vector3(0f, 0.038f, 0.42f), new Vector3(0.046f, 0.046f, 0.56f), steel, _shotgun);
+        Cube(new Vector3(0f, 0.038f, 0.71f), new Vector3(0.056f, 0.056f, 0.05f), steelLight, _shotgun);
+        Cube(new Vector3(0f, -0.018f, 0.40f), new Vector3(0.036f, 0.036f, 0.52f), steelLight, _shotgun);
+        Cube(new Vector3(0f, 0.078f, 0.66f), new Vector3(0.012f, 0.032f, 0.012f), steelLight, _shotgun);
+        Cube(new Vector3(0f, -0.062f, -0.02f), new Vector3(0.02f, 0.035f, 0.09f), steel, _shotgun);
+        // Помпа (двигается при перезарядке)
+        _pump = new GameObject("Pump").transform;
+        _pump.SetParent(_shotgun, false);
+        _pump.localPosition = new Vector3(0f, -0.018f, 0.34f);
+        Cube(Vector3.zero, new Vector3(0.062f, 0.062f, 0.22f), wood, _pump);
+        for (int i = 0; i < 4; i++)
+            Cube(new Vector3(0f, 0f, -0.075f + i * 0.05f),
+                new Vector3(0.066f, 0.066f, 0.016f), woodDark, _pump);
+        // Руки: левая на помпе, правая на рукоятке, рукава уходят вниз экрана
+        Cube(new Vector3(0f, -0.085f, 0.34f), new Vector3(0.075f, 0.055f, 0.12f), skin, _shotgun);
+        Cube(new Vector3(0.01f, -0.095f, -0.12f), new Vector3(0.075f, 0.09f, 0.08f), skin, _shotgun);
+        var armL = Cube(new Vector3(0.10f, -0.26f, 0.16f), new Vector3(0.10f, 0.10f, 0.52f), sleeve, _shotgun);
+        armL.transform.localRotation = Quaternion.Euler(38f, -18f, 0f);
+        var armR = Cube(new Vector3(0.13f, -0.28f, -0.28f), new Vector3(0.10f, 0.10f, 0.44f), sleeve, _shotgun);
+        armR.transform.localRotation = Quaternion.Euler(42f, -22f, 0f);
+
+        _shotgun.localPosition = new Vector3(0.35f, -0.35f, 0.50f);
+        _shotgun.localScale = Vector3.one * 0.88f;
+        _shotgun.localRotation = Quaternion.Euler(2f, -9f, 0f);
+    }
+
+    float _sinceShot = 10f;
+
+    void AnimateShotgun(float dt, bool moving)
+    {
+        _sinceShot += dt;
+        _recoil = Mathf.Max(0f, _recoil - dt * 3.0f);
+        float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.010f : Mathf.Sin(Time.time * 1.6f) * 0.003f;
+        float swayX = _locked ? Mathf.Clamp(-Input.GetAxis("Mouse X") * 0.010f, -0.025f, 0.025f) : 0f;
+        _shotgun.localPosition = new Vector3(0.35f + swayX,
+            -0.35f + bob + _recoil * 0.035f, 0.50f - _recoil * 0.15f);
+        _shotgun.localRotation = Quaternion.Euler(2f - _recoil * 13f, -9f, _recoil * 3f);
+        // Помпа: назад-вперёд после выстрела
+        float pump = _sinceShot > 0.28f && _sinceShot < 0.62f
+            ? Mathf.Sin((_sinceShot - 0.28f) / 0.34f * Mathf.PI) : 0f;
+        if (_pump) _pump.localPosition = new Vector3(0f, -0.018f, 0.34f - pump * 0.10f);
+    }
+
+    Transform FindVoxelAlongRay(Vector3 origin, Vector3 dir, float range, out float bestT)
+    {
+        Transform best = null;
+        bestT = float.MaxValue;
+        foreach (var tr in _voxels)
+        {
+            if (tr == null) continue;
+            Vector3 to = tr.position - origin;
+            float t = Vector3.Dot(to, dir);
+            if (t < 0.15f || t > range || t >= bestT) continue;
+            float perp = (to - dir * t).magnitude;
+            float tol = Mathf.Max(0.065f, tr.localScale.x * 0.8f);
+            if (perp > tol) continue;
+            best = tr;
+            bestT = t;
+        }
+        return best;
+    }
+
+    // Выстрел дробью: 9 дробин с разбросом, каждая выбивает кусок стены/тела.
+    void FireShotgun()
+    {
+        if (_shotCooldown > 0f) return;
+        _shotCooldown = 0.85f;
+        _sinceShot = 0f;
+        _recoil = 1f;
+        _kick = Mathf.Max(_kick, 1.5f);
+        Play(_sndShot, 1f);
+        Vector3 origin = _cam.transform.position;
+        _flash.transform.position = _cam.transform.TransformPoint(0.28f, -0.22f, 1.35f);
+        _flash.intensity = 5f;
+        Dust(_cam.transform.TransformPoint(0.28f, -0.22f, 1.45f),
+            new Color(0.75f, 0.74f, 0.72f), 8);
+        for (int i = 0; i < 9; i++)
+        {
+            var local = new Vector3(Random.Range(-0.075f, 0.075f),
+                Random.Range(-0.075f, 0.075f), 1f).normalized;
+            Vector3 dir = _cam.transform.TransformDirection(local);
+            var best = FindVoxelAlongRay(origin, dir, 40f, out _);
+            if (best != null)
+            {
+                var color = best.GetComponent<MeshRenderer>().sharedMaterial.color;
+                Chip(best.position, 0.19f);
+                Dust(best.position, color, 5);
+            }
+            else if (Physics.Raycast(origin, dir, out var hit, 40f))
+            {
+                Dust(hit.point, new Color(0.7f, 0.68f, 0.62f), 3);
+            }
+        }
+    }
+
     // Удар: цель по самим вокселям вдоль луча прицела (надёжно, как в v0.4).
     void HammerHit()
     {
@@ -848,7 +1080,6 @@ public class VoxelHumanGame : MonoBehaviour
     int Detach(Vector3 center, float radius, float force)
     {
         int count = 0;
-        float r2 = radius * radius;
         var barrelHits = new List<Vector3>();
         for (int i = _voxels.Count - 1; i >= 0; i--)
         {
@@ -856,7 +1087,10 @@ public class VoxelHumanGame : MonoBehaviour
             if (tr == null) { _voxels.RemoveAt(i); continue; }
             Vector3 p = tr.position;
             Vector3 dir = p - center;
-            if (dir.sqrMagnitude > r2) continue;
+            // Рваные края дыры: радиус гуляет по направлению, как на референсе
+            float ragged = radius * (0.70f + 0.58f * RaggedNoise(dir, center)
+                + 0.16f * Mathf.Sin(p.x * 6.3f + p.y * 8.1f + p.z * 4.7f));
+            if (dir.sqrMagnitude > ragged * ragged) continue;
             _voxels.RemoveAt(i);
             count++;
             if (_barrelVoxels.Remove(tr) && barrelHits.Count == 0)
@@ -867,6 +1101,18 @@ public class VoxelHumanGame : MonoBehaviour
         foreach (var p in barrelHits)
             StartCoroutine(BarrelBoom(p));
         return count;
+    }
+
+    // Плавный шум 0..1 по направлению — края дыры получаются рваными,
+    // с торчащими вокселями, а не ровным кругом.
+    static float RaggedNoise(Vector3 dir, Vector3 center)
+    {
+        Vector3 d = dir.sqrMagnitude > 0.0001f ? dir.normalized : Vector3.up;
+        float n = Mathf.Sin(d.x * 9.1f + center.x * 3.7f)
+                + Mathf.Sin(d.y * 11.3f + center.y * 2.9f)
+                + Mathf.Sin(d.z * 7.7f + d.x * 5.3f)
+                + Mathf.Sin((d.x + d.y) * 17.9f);
+        return Mathf.Clamp01(0.5f + n * 0.16f);
     }
 
     IEnumerator BarrelBoom(Vector3 at)
@@ -881,12 +1127,59 @@ public class VoxelHumanGame : MonoBehaviour
         go.transform.SetParent(null, true);
         if (go.GetComponent<BoxCollider>() == null) go.AddComponent<BoxCollider>();
         var rb = go.AddComponent<Rigidbody>();
-        rb.mass = 0.4f;
+        float vs = tr.localScale.x;
+        rb.mass = Mathf.Max(0.15f, vs * vs * vs * 220f); // стена 0,2 м — тяжёлая
+        rb.drag = 0.35f;
+        rb.angularDrag = 0.6f;
+        rb.sleepThreshold = 0.35f;
         float falloff = radius > 0.01f ? 1f - Mathf.Clamp01(dir.magnitude / radius) : 0f;
-        rb.AddForce((dir.normalized + Vector3.up * 0.45f) * force * (0.3f + falloff),
-            ForceMode.Impulse);
+        rb.AddForce((dir.normalized + Vector3.up * 0.18f) * force
+            * (0.25f + falloff * 0.75f) / (1f + vs * 4f), ForceMode.Impulse);
         rb.AddTorque(Random.insideUnitSphere * 5f, ForceMode.Impulse);
-        StartCoroutine(ShrinkAndDestroy(go, Random.Range(6f, 10f)));
+        // Обломки остаются кучей на земле, как на референсе: не исчезают
+        // быстро, засыпают и застывают; убираем только самые старые по лимиту.
+        _debris.Enqueue(go);
+        if (vs >= 0.18f)
+        {
+            var col = go.GetComponent<MeshRenderer>().sharedMaterial.color;
+            for (int i = 0; i < 2; i++)
+            {
+                var chunk = Cube(go.transform.position + Random.insideUnitSphere * 0.10f,
+                    Vector3.one * Random.Range(0.07f, 0.11f),
+                    Shade(col, Random.Range(0, 100000)), null);
+                chunk.AddComponent<BoxCollider>();
+                var crb = chunk.AddComponent<Rigidbody>();
+                crb.mass = 0.3f;
+                crb.drag = 0.35f;
+                crb.velocity = rb.velocity * 0.7f + Random.insideUnitSphere * 0.8f;
+                crb.AddTorque(Random.insideUnitSphere * 6f, ForceMode.Impulse);
+                _debris.Enqueue(chunk);
+                StartCoroutine(SettleDebris(chunk, crb));
+            }
+        }
+        while (_debris.Count > 3000)
+        {
+            var old = _debris.Dequeue();
+            if (old) Destroy(old);
+        }
+        StartCoroutine(SettleDebris(go, rb));
+    }
+
+    IEnumerator SettleDebris(GameObject go, Rigidbody rb)
+    {
+        yield return new WaitForSeconds(0.7f);
+        float waited = 0f;
+        while (go && rb && waited < 7f)
+        {
+            if (rb.velocity.sqrMagnitude < 0.06f && rb.angularVelocity.sqrMagnitude < 0.3f)
+            {
+                rb.isKinematic = true; // куча застыла, физику больше не грузит
+                yield break;
+            }
+            waited += 0.25f;
+            yield return new WaitForSeconds(0.25f);
+        }
+        if (go && rb) rb.isKinematic = true;
     }
 
     // ---------- Обрушение: части без опоры на землю падают ----------
@@ -982,6 +1275,7 @@ public class VoxelHumanGame : MonoBehaviour
     {
         float dt = Time.deltaTime;
         _swingCooldown -= dt;
+        _shotCooldown -= dt;
         _kick = Mathf.Max(0f, _kick - dt * 5f);
         if (_flash && _flash.intensity > 0f)
             _flash.intensity = Mathf.Max(0f, _flash.intensity - dt * 22f);
@@ -1034,12 +1328,17 @@ public class VoxelHumanGame : MonoBehaviour
             _playerPos.y += _velY * dt;
             if (_playerPos.y <= 0f) { _playerPos.y = 0f; _velY = 0f; _grounded = true; }
 
-            if (_locked && Input.GetMouseButton(0) && _swingT >= 1f && _swingCooldown <= 0f)
+            if (Input.GetKeyDown(KeyCode.Alpha1)) Equip(1);
+            if (Input.GetKeyDown(KeyCode.Alpha2)) Equip(2);
+            if (_locked && _weapon == 1 && Input.GetMouseButton(0)
+                && _swingT >= 1f && _swingCooldown <= 0f)
             {
                 _swingT = 0f;
                 _swingHitDone = false;
                 _swingCooldown = 0.32f;
             }
+            if (_locked && _weapon == 2 && Input.GetMouseButton(0))
+                FireShotgun();
             if (Input.GetKeyDown(KeyCode.G) && Physics.Raycast(_cam.transform.position,
                     _cam.transform.forward, out var hit2, 60f))
                 ExplodeAt(hit2.point, 2.6f, 13f);
@@ -1048,7 +1347,7 @@ public class VoxelHumanGame : MonoBehaviour
                 _destroyed = 0;
                 BuildWorld();
                 SpawnHumans();
-                BuildHammer();
+                Equip(_weapon);
             }
         }
 
@@ -1056,7 +1355,8 @@ public class VoxelHumanGame : MonoBehaviour
             (Mathf.Abs(Input.GetAxisRaw("Horizontal")) + Mathf.Abs(Input.GetAxisRaw("Vertical")) > 0f);
         float bob = moving ? Mathf.Sin(Time.time * 9f) * 0.03f : 0f;
         ApplyCamera(bob);
-        AnimateHammer(dt, moving);
+        if (_weapon == 1) AnimateHammer(dt, moving);
+        else AnimateShotgun(dt, moving);
     }
 
     static Texture2D _whiteTex;
@@ -1099,10 +1399,10 @@ public class VoxelHumanGame : MonoBehaviour
         Rect(14f, 12f, 330f, 66f, new Color(0f, 0f, 0f, 0.38f));
         GUI.Label(new UnityEngine.Rect(26f, 18f, 320f, 30f), "VoxelHuman", title);
         GUI.Label(new UnityEngine.Rect(26f, 48f, 320f, 24f),
-            "Разрушено вокселей: " + _destroyed, small);
+            "Разрушено вокселей: " + _destroyed + "   Оружие: " + (_weapon == 1 ? "молоток" : "дробовик"), small);
 
         string hint = _locked
-            ? "ЛКМ — молоток   G — взрыв   R — заново   WASD — движение   Space — прыжок   Shift — бег   Esc — курсор"
+            ? "1 — молоток   2 — дробовик   ЛКМ — атака   G — взрыв   R — заново   WASD   Space — прыжок   Shift — бег"
             : "Кликни, чтобы захватить мышь и играть";
         var hintStyle = new GUIStyle(small) { alignment = TextAnchor.MiddleCenter };
         float w = Mathf.Min(Screen.width - 40f, 860f);
